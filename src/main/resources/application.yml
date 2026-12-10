@@ -1,0 +1,95 @@
+server:
+  # 端口来自 .env（没有这个文件就用默认值），和 docker-compose.yml 用的是同一份配置
+  port: ${APP_PORT:9100}
+
+spring:
+  application:
+    name: reliable-notify
+  config:
+    # 让应用和 docker compose 共用同一份端口配置；文件不存在也不报错
+    import: optional:file:.env[.properties]
+  datasource:
+    # MySQL 镜像默认是 UTC，会比本地时间慢 8 小时。时区在服务端解决：
+    # docker-compose.yml 里用 --default-time-zone=+08:00 把它调成北京时间，这里不需要再动连接时区。
+    # （不要加 forceConnectionTimeZoneToSession=true：它依赖服务端装载了命名时区表，没装的 MySQL 会直接连不上）
+    url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
+    username: notify
+    password: notify
+  mail:
+    # Mailpit：本地收邮件的测试邮箱
+    host: 127.0.0.1
+    port: ${MAILPIT_SMTP_PORT:1025}
+    # 必须显式设超时。JavaMail 默认是无限等待，邮件服务器一旦没有响应，消费线程会永远卡在 SENDING
+    properties:
+      mail.smtp:
+        connectiontimeout: 3000
+        timeout: 5000
+        writetimeout: 5000
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    # SQL 交给 SLF4J 输出：把 mapper 包的日志调到 DEBUG 就能看到实际执行的 SQL
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+
+rocketmq:
+  name-server: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:${ROCKETMQ_NAMESRV_PORT:9876}}
+  producer:
+    group: notify-producer
+    send-message-timeout: 3000
+    retry-times-when-send-failed: 1
+
+notify:
+  # 通知消息统一投递到这个 Topic
+  topic: notify-send-topic
+  # NotifyConsumer 的消费组。死信 Topic 的名字是「%DLQ% + 消费组名」，所以改名要小心
+  consumer-group: notify_consumer_group
+  # 死信消费者自己的消费组，必须和上面不是一个组
+  dlq-consumer-group: notify_dlq_consumer_group
+  consumer:
+    # 消费失败最多重试几次，重试耗尽后消息进入死信队列。
+    # 配合 broker.conf 里调短的延迟级别，重试间隔是 2 秒、5 秒、10 秒
+    max-reconsume-times: 3
+    # 消费者启动失败后（通常是 NameServer 暂时连不上）隔多久重试。启动失败不会拖垮应用的启动
+    start-retry-seconds: 10
+  send-record:
+    # SENDING 状态超过多少分钟没有结果，就认为消费者在发送途中崩溃了，重置并重发
+    stale-sending-minutes: 2
+    stale-check-interval-ms: 60000
+  channel:
+    email:
+      # 发件人地址。Mailpit 只收不投，填什么都行
+      from: notify@example.com
+    # mock 短信渠道。运行时可以通过 PUT /admin/mock-sms/config 修改，不用重启
+    mock-sms:
+      # 模拟供应商的处理耗时，单位毫秒
+      delay-ms: 50
+      # 失败率，0.0 ~ 1.0
+      fail-rate: 0.0
+      # 失败时模拟哪种错误：RETRYABLE 系统繁忙，NON_RETRYABLE 号码异常
+      fail-kind: RETRYABLE
+  outbox:
+    # 转发器多久扫一次 outbox 表
+    scan-interval-ms: 500
+    # 一轮最多处理多少条
+    batch-size: 100
+    # 投递失败后的退避时间：base、base*2、base*4 ... 封顶 max（单位：秒）
+    backoff-base-seconds: 1
+    backoff-max-seconds: 30
+  # 故障注入开关：只用于测试，平时保持 false
+  fault:
+    # 写完两张表、事务提交前抛异常
+    before-tx-commit: false
+    # MQ 已发送成功、outbox 还没改成 SENT 时抛异常（模拟进程在两步之间崩溃）
+    after-send-before-mark: false
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    # 想看转发器实际执行的 SQL（包括 FOR UPDATE SKIP LOCKED），保持 debug
+    com.reliable.notify.dal.mysql: debug

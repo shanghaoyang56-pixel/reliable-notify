@@ -1,0 +1,90 @@
+-- 可靠异步通知服务 · 建表脚本
+--
+-- 每张表的唯一索引对应一个「不重复」的保证：
+--   notify_template.uk_code          同一个模板编码只有一份
+--   notify_request.uk_biz_key        业务方 / 定时任务重复提交，会被数据库直接拒绝
+--   send_record.uk_request_receiver  同一条 MQ 消息重复投递，只会有一条发送记录（消费幂等）
+
+CREATE DATABASE IF NOT EXISTS notify DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+USE notify;
+
+-- 消息模板
+CREATE TABLE IF NOT EXISTS notify_template (
+    id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    code        VARCHAR(64)  NOT NULL COMMENT '模板编码，业务方用它来指定模板',
+    channel     VARCHAR(16)  NOT NULL COMMENT '渠道：EMAIL / SMS / IN_APP',
+    title       VARCHAR(128) NOT NULL DEFAULT '' COMMENT '标题，支持 ${var} 占位',
+    content     TEXT         NOT NULL COMMENT '正文，支持 ${var} 占位',
+    dedup_rule  JSON         NULL COMMENT '频次去重配置，例如 {"windowMinutes":60,"maxCount":3}；为空表示不去重',
+    status      TINYINT      NOT NULL DEFAULT 0 COMMENT '状态：0 开启，1 停用',
+    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_code (code)
+) ENGINE = InnoDB COMMENT = '消息模板';
+
+-- 一次业务发送请求
+CREATE TABLE IF NOT EXISTS notify_request (
+    id            BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    request_id    VARCHAR(32)  NOT NULL COMMENT '请求号，接口返回给业务方，也是全链路追踪的钥匙',
+    biz_key       VARCHAR(128) NOT NULL COMMENT '业务键（业务ID + 提醒类型 + 日期 等），由业务方保证唯一',
+    template_code VARCHAR(64)  NOT NULL COMMENT '模板编码',
+    channel     VARCHAR(16)  NOT NULL COMMENT '渠道，提交时从模板带过来：EMAIL / SMS。消费时即使模板被删，也知道该走哪个渠道',
+    receivers     JSON         NOT NULL COMMENT '接收人列表，例如 ["zhangsan@example.com"]',
+    params        JSON         NOT NULL COMMENT '模板变量，例如 {"name":"张三","days":30}',
+    created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_request_id (request_id),
+    UNIQUE KEY uk_biz_key (biz_key)
+) ENGINE = InnoDB COMMENT = '一次业务发送请求';
+
+-- 本地消息表：待投递到 MQ 的消息。和 notify_request 在同一个本地事务里写入
+CREATE TABLE IF NOT EXISTS outbox_message (
+    id            BIGINT      NOT NULL AUTO_INCREMENT COMMENT '主键',
+    request_id    VARCHAR(32) NOT NULL COMMENT '对应的请求号',
+    topic         VARCHAR(64) NOT NULL COMMENT '要投递到的 RocketMQ Topic',
+    payload       TEXT        NOT NULL COMMENT '消息体（JSON）',
+    status        VARCHAR(8)  NOT NULL DEFAULT 'NEW' COMMENT 'NEW 待投递，SENT 已投递',
+    retry_count   INT         NOT NULL DEFAULT 0 COMMENT '投递失败次数',
+    next_retry_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最早可以投递的时间；失败后退避到更晚的时间',
+    created_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    -- 转发器按「状态 + 可投递时间」扫描，走这个索引
+    KEY idx_status_next_retry (status, next_retry_at)
+) ENGINE = InnoDB COMMENT = '本地消息表：待投递 MQ 的消息';
+
+-- 发送记录：每个接收人、每个渠道一条，记录完整生命周期
+CREATE TABLE IF NOT EXISTS send_record (
+    id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    request_id  VARCHAR(32)  NOT NULL COMMENT '请求号',
+    channel     VARCHAR(16)  NOT NULL COMMENT '渠道：EMAIL / SMS / IN_APP',
+    receiver    VARCHAR(255) NOT NULL COMMENT '接收人：邮箱 / 手机号 / 用户ID',
+    content     TEXT         NULL COMMENT '最终发出的内容',
+    status      VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED',
+    fail_reason VARCHAR(512) NOT NULL DEFAULT '' COMMENT '失败原因',
+    attempts    INT          NOT NULL DEFAULT 0 COMMENT '实际调用渠道的次数',
+    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    -- 消费幂等的关键：同一条消息重复投递时，第二次插入会因唯一索引冲突而失败
+    UNIQUE KEY uk_request_receiver (request_id, receiver, channel),
+    -- 追查「卡在 SENDING」这类记录时按状态查
+    KEY idx_status_updated (status, updated_at)
+) ENGINE = InnoDB COMMENT = '发送记录，每个接收人每个渠道一条';
+
+-- 发送记录的状态变更日志：只追加不修改，用来回答「这条通知什么时候、因为什么失败了」
+CREATE TABLE IF NOT EXISTS send_record_log (
+    id          BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    record_id   BIGINT        NOT NULL COMMENT 'send_record.id',
+    request_id  VARCHAR(32)   NOT NULL COMMENT '请求号（冗余一份，方便按请求查整条链路）',
+    from_status VARCHAR(16)   NOT NULL DEFAULT '' COMMENT '变更前状态；记录第一次插入时为空',
+    to_status   VARCHAR(16)   NOT NULL COMMENT '变更后状态',
+    detail      VARCHAR(1024) NOT NULL DEFAULT '' COMMENT '说明：失败原因、第几次重试、由谁触发',
+    created_at  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发生时间',
+    PRIMARY KEY (id),
+    KEY idx_record_id (record_id),
+    KEY idx_request_id (request_id)
+) ENGINE = InnoDB COMMENT = '发送记录的状态变更日志，只追加不修改';

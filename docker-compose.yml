@@ -1,0 +1,103 @@
+# 可靠异步通知服务 · 本地依赖环境
+#
+#   启动：docker compose up -d        查看：docker compose ps        停止并清空容器：docker compose down
+#   彻底重来（连数据一起删）：docker compose down -v
+#
+# 这里只有中间件。应用本身在宿主机上启动：mvn spring-boot:run
+#
+# 端口都可以在 .env 里改（参考 .env.example）。
+# RocketMQ Broker 对外的 10909 / 10911 / 10912 除外，原因见 .env.example
+
+name: reliable-notify
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: notify-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: notify
+      MYSQL_USER: notify
+      MYSQL_PASSWORD: notify
+      TZ: Asia/Shanghai
+    # 镜像默认时区是 UTC，会比北京时间慢 8 小时。outbox 的重试时间用的是 MySQL 的 NOW()，所以在服务端把时区调对
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 数据卷是空的时候（第一次启动），MySQL 会按文件名顺序自动执行这两个脚本：建表、灌初始模板
+      - ./sql/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./sql/02_init_data.sql:/docker-entrypoint-initdb.d/02_init_data.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: notify-redis
+    # 本地环境不需要持久化
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "${REDIS_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.2
+    container_name: notify-rocketmq-namesrv
+    # NameServer 和下面的 Broker 用的是同一个镜像，靠启动命令区分
+    command: sh mqnamesrv
+    environment:
+      # 镜像里的启动脚本默认要 1g 堆，开发机上用不着这么多。HEAP_OPTS 可以整体覆盖堆大小
+      HEAP_OPTS: "-Xms256m -Xmx256m -Xmn128m"
+      TZ: Asia/Shanghai
+    ports:
+      - "${ROCKETMQ_NAMESRV_PORT:-9876}:9876"
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.2
+    container_name: notify-rocketmq-broker
+    # --enable-proxy：RocketMQ 5 的 Local 模式，Proxy 和 Broker 在同一个进程里
+    command: sh mqbroker -n rocketmq-namesrv:9876 -c /home/rocketmq/broker.conf --enable-proxy
+    depends_on:
+      - rocketmq-namesrv
+    environment:
+      # 同上，Broker 的脚本默认要 2g 堆
+      HEAP_OPTS: "-Xms768m -Xmx768m -Xmn256m -XX:MaxDirectMemorySize=512m"
+      TZ: Asia/Shanghai
+    # JVM 的 GC 日志写在 /dev/shm 里，容器默认只给 64MB，会被写满
+    shm_size: 512m
+    ports:
+      # 10911 是 Broker 的监听端口，10909 是 VIP 端口（发送消息时默认会走它），10912 是 HA 端口
+      - "10909:10909"
+      - "10911:10911"
+      - "10912:10912"
+      # Proxy 的 gRPC 端口：RocketMQ 5 的新客户端走这里，容器内固定是 8080
+      - "${ROCKETMQ_PROXY_PORT:-18080}:8080"
+    volumes:
+      - ./docker/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+      # 注意：这里故意没有挂数据卷。镜像用非 root 用户（uid 3000）运行，而新建的数据卷属于 root，
+      # 挂上去 Broker 没有写权限。所以消息存在容器的可写层：stop / start / restart 之后还在，
+      # docker compose down 重建容器时才会清空，本地开发足够
+
+  # 本地收邮件的测试邮箱：应用把邮件发到 1025，打开 http://localhost:8025 就能看到
+  mailpit:
+    image: axllent/mailpit
+    container_name: notify-mailpit
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${MAILPIT_HTTP_PORT:-8025}:8025"
+
+volumes:
+  mysql-data:

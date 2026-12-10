@@ -1,0 +1,16 @@
+# Maven
+target/
+
+# 本地端口 / 密码配置（从 .env.example 复制而来）
+.env
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# ZCode 会话数据
+.zcode/
+
+# 运行日志
+*.log

@@ -1,0 +1,2 @@
+# 统一用 LF：broker.conf、SQL 这些文件会被挂进容器，CRLF 容易出问题
+* text=auto eol=lf
