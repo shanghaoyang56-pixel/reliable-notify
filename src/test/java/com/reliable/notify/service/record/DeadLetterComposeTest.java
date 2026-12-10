@@ -9,6 +9,7 @@ import com.reliable.notify.controller.vo.SendRecordTraceRespVO;
 import com.reliable.notify.service.outbox.ComposeTestBase;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
@@ -28,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 再往后多走一步：渠道恢复后人工补偿，记录最终变成 SUCCESS
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@EnabledIfSystemProperty(named = "compose", matches = "true",
+        disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
 class DeadLetterComposeTest extends ComposeTestBase {
 
     @Test

@@ -22,8 +22,11 @@ public class SendRecordTraceRespVO {
     @Schema(description = "状态：PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED", example = "SUCCESS")
     private String status;
 
-    @Schema(description = "实际调用渠道的次数", example = "4")
+    @Schema(description = "实际调用渠道的次数。被限流、夜间屏蔽、被频次规则拦下都不算", example = "4")
     private Integer attempts;
+
+    @Schema(description = "被推迟重投的次数：渠道限流、夜间屏蔽", example = "0")
+    private Integer deferCount;
 
     @Schema(description = "最近一次失败的原因。成功之后不清空", example = "ConnectException：Connection refused")
     private String failReason;

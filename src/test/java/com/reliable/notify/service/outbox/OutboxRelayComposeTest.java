@@ -10,6 +10,7 @@ import org.apache.rocketmq.common.message.MessageExt;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.boot.test.context.SpringBootTest;
 
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  * 完整链路：提交 → outbox → 转发器 → RocketMQ → 消费者
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@EnabledIfSystemProperty(named = "compose", matches = "true",
+        disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
 class OutboxRelayComposeTest extends ComposeTestBase {
 
     private static final String NAME_SERVER = "127.0.0.1:9876";

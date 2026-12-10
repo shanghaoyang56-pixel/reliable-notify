@@ -16,8 +16,12 @@ import com.reliable.notify.dal.mysql.NotifyTemplateMapper;
 import com.reliable.notify.dal.mysql.SendRecordLogMapper;
 import com.reliable.notify.dal.mysql.SendRecordMapper;
 import com.reliable.notify.service.notify.NotifyRequestJsonParser;
+import com.reliable.notify.service.dedup.DedupTicket;
+import com.reliable.notify.service.dedup.FrequencyDeduper;
 import com.reliable.notify.service.outbox.OutboxPayload;
 import com.reliable.notify.service.outbox.OutboxWriter;
+import com.reliable.notify.service.quiet.QuietHours;
+import com.reliable.notify.service.ratelimit.ChannelRateLimiter;
 import com.reliable.notify.service.template.TemplateRenderer;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -25,9 +29,11 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 @Slf4j
@@ -51,6 +57,12 @@ public class SendRecordServiceImpl implements SendRecordService {
     private ChannelErrorClassifier errorClassifier;
     @Resource
     private NotifyRequestJsonParser requestJsonParser;
+    @Resource
+    private QuietHours quietHours;
+    @Resource
+    private FrequencyDeduper frequencyDeduper;
+    @Resource
+    private ChannelRateLimiter rateLimiter;
 
     /**
      * 每个渠道一个处理器。用构造器注入：有了新渠道只要加一个 Bean，这里不用改
@@ -133,13 +145,42 @@ public class SendRecordServiceImpl implements SendRecordService {
             return Outcome.SKIPPED;
         }
 
-        // 3. 抢占：PENDING → SENDING。抢不到说明别的线程刚好把它抢走了
-        int attempts = record.getAttempts() != null ? record.getAttempts() : 0;
-        if (!transitionService.markSending(record.getId(), requestId, attempts + 1)) {
+        // 3. 抢占：PENDING → SENDING，拿到这一次发送的号。抢不到说明别的线程刚好把它抢走了。
+        //    之后改这条记录的状态都要带上这个号：发送途中卡住太久、被别的线程重发的话，号会变，过时的结果就写不进去
+        Integer attempt = transitionService.markSending(record.getId(), requestId);
+        if (attempt == null) {
             return Outcome.SKIPPED;
         }
 
-        // 4. 渲染并发送
+        // 4. 发送前的三道检查。放在抢占之后，是因为只有抢到 SENDING 的那个线程才有资格下结论：
+        //    同一条消息被重复投递时，两个线程处理的是同一条记录，不能各自判断、各自改状态
+
+        // 4.1 夜间屏蔽：非紧急通知在屏蔽时段里不发，退回去等到时段结束再投递
+        Optional<LocalDateTime> quietUntil = quietHours.shouldDefer(template);
+        if (quietUntil.isPresent()) {
+            transitionService.deferUntil(record, attempt, quietHours.reason(), quietUntil.get());
+            return Outcome.DEFERRED;
+        }
+
+        // 4.2 频次去重：给这次发送占一个名额。占不到说明这个接收人最近收到的太多了，不再发
+        DedupTicket ticket = frequencyDeduper.reserve(template, receiver, record.getId());
+        if (!ticket.allowed()) {
+            transitionService.markFiltered(record.getId(), requestId, attempt, ticket.reason());
+            return Outcome.FILTERED;
+        }
+
+        // 4.3 渠道限流：拿不到令牌。这不算发送失败，不占 RocketMQ 的重试次数，退回去等一会儿再投递。
+        //     越是反复被推迟，等得越久
+        if (!rateLimiter.tryAcquire(channel)) {
+            // 名额先还回去，下一次重新处理时会重新占
+            ticket.release();
+            int timesDeferred = (record.getDeferCount() != null ? record.getDeferCount() : 0) + 1;
+            transitionService.deferForRateLimit(record, attempt,
+                    "渠道限流（" + rateLimiter.describeRule(channel) + "），没有发送", rateLimiter.nextDeferDelayMs(timesDeferred));
+            return Outcome.DEFERRED;
+        }
+
+        // 5. 渲染并发送
         try {
             ChannelHandler handler = handlers.get(channel);
             if (handler == null) {
@@ -155,14 +196,16 @@ public class SendRecordServiceImpl implements SendRecordService {
             sendRecordMapper.updateContent(record.getId(), content);
             handler.send(new SendMessage(record.getId(), requestId, receiver, title, content));
         } catch (Exception ex) {
-            // 5. 失败：先分类。可重试的退回 PENDING 等 RocketMQ 重新投递；不可重试的直接标 FAILED
+            // 6. 失败：先把频次名额还回去（没有发出去，不该占着名额），再给错误分类。
+            //    可重试的退回 PENDING 等 RocketMQ 重新投递；不可重试的直接标 FAILED
+            ticket.release();
             boolean retryable = errorClassifier.isRetryable(ex);
-            transitionService.markFailure(record.getId(), requestId, retryable, errorClassifier.describe(ex));
+            transitionService.markFailure(record.getId(), requestId, attempt, retryable, errorClassifier.describe(ex));
             return retryable ? Outcome.RETRY_LATER : Outcome.FAILED;
         }
 
-        // 6. 成功
-        transitionService.markSuccess(record.getId(), requestId);
+        // 7. 成功
+        transitionService.markSuccess(record.getId(), requestId, attempt);
         return Outcome.SENT;
     }
 
@@ -283,9 +326,19 @@ public class SendRecordServiceImpl implements SendRecordService {
         RETRY_LATER,
 
         /**
-         * 失败了，重试没有意义：记录已标成 FAILED
+         * 没有发送，重试没有意义：记录已标成 FAILED
          */
         FAILED,
+
+        /**
+         * 没有发送，被规则拦下（频次去重）：记录已标成 FILTERED
+         */
+        FILTERED,
+
+        /**
+         * 这一次不发送，稍后再发（渠道限流、夜间屏蔽）：记录已退回 PENDING，并写了一条延迟的 outbox 消息
+         */
+        DEFERRED,
 
         /**
          * 没有发送：记录已经处理过，或者被别的线程抢走了

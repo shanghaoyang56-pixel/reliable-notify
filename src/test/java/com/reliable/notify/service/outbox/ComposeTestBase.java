@@ -20,15 +20,17 @@ import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.annotation.DirtiesContext;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -43,14 +45,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * compose 链路测试的公共基类：应用连的是 docker compose 起的 MySQL 和 RocketMQ，
+ * compose 链路测试的公共基类：应用连的是 docker compose 起的 MySQL、Redis 和 RocketMQ，
  * 用的是和平时启动完全一样的配置，所以测的就是真实的投递链路。
  *
  * 运行方式：先 docker compose up -d，再 mvn test -Dcompose=true
+ *
+ * 跳过条件（@EnabledIfSystemProperty）写在每个具体的测试类上，不写在这里：
+ * 基类上的条件对子类不生效，写在基类上的话，不带 -Dcompose=true 时这些用例照样会跑
  */
 @Tag("compose")
-@EnabledIfSystemProperty(named = "compose", matches = "true",
-        disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
 // 每个测试类跑完就关掉它的应用上下文：每个上下文里都跑着转发器和消费者，留着会干扰下一个测试类
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 public abstract class ComposeTestBase {
@@ -84,6 +87,14 @@ public abstract class ComposeTestBase {
      * 这个用例提交过的所有 requestId，用例结束时按它清理本地库，不污染开发数据
      */
     protected final List<String> requestIds = new ArrayList<>();
+
+    @DynamicPropertySource
+    static void testFriendlyProperties(DynamicPropertyRegistry registry) {
+        // 提醒任务不在测试里定时触发（cron 配成 "-" 就是关闭）：免得测试恰好跑在 9 点，被一次意外的扫描干扰
+        registry.add("notify.remind.cron", () -> "-");
+        // 夜间屏蔽关掉：否则晚上跑测试时，所有通知都会被推迟到第二天早上，用例全部超时
+        registry.add("notify.quiet-hours.enabled", () -> "false");
+    }
 
     @BeforeEach
     void awaitConsumerStarted() throws InterruptedException {
@@ -220,7 +231,15 @@ public abstract class ComposeTestBase {
         System.out.println("[compose] $ " + String.join(" ", command));
 
         // 工作目录就是项目根目录，docker compose 在那里找 docker-compose.yml
-        Process process = new ProcessBuilder(command).inheritIO().start();
+        Process process;
+        try {
+            process = new ProcessBuilder(command).inheritIO().start();
+        } catch (IOException ex) {
+            // 把「系统找不到指定的文件」翻译成能照着做的一句话
+            fail("找不到 docker 命令，无法执行：" + String.join(" ", command)
+                    + "。请确认 docker 在当前终端的 PATH 上（Docker Desktop 装在用户目录下时，之前开着的终端要重开一个）");
+            return;
+        }
         assertTrue(process.waitFor(120, TimeUnit.SECONDS),
                 "docker compose 超时：" + String.join(" ", command));
         assertEquals(0, process.exitValue(), "docker compose 失败：" + String.join(" ", command));

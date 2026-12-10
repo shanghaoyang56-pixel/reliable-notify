@@ -15,6 +15,12 @@ spring:
     url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
     username: notify
     password: notify
+  data:
+    redis:
+      # compose 里的 Redis。Redisson 从这里读地址：定时任务的锁、渠道限流、频次去重都用它。
+      # Redis 不可用时的处理见 ChannelRateLimiter、FrequencyDeduper、RemindServiceImpl 里的注释
+      host: 127.0.0.1
+      port: ${REDIS_PORT:16379}
   mail:
     # Mailpit：本地收邮件的测试邮箱
     host: 127.0.0.1
@@ -78,6 +84,38 @@ notify:
     # 投递失败后的退避时间：base、base*2、base*4 ... 封顶 max（单位：秒）
     backoff-base-seconds: 1
     backoff-max-seconds: 30
+  # 渠道限流：每个渠道一条规则，interval-ms 毫秒内最多调用渠道 rate 次
+  rate-limit:
+    # 总开关。运行时可以用 PUT /admin/rate-limit/config 改，不用重启
+    enabled: true
+    # 被限流的消息隔多久重新投递。第 n 次被推迟后等 defer-delay-ms 的 2^(n-1) 倍，封顶 defer-max-ms；
+    # 实际再乘 1 ~ 2 倍的随机量，让同一批被推迟的消息错开回来
+    defer-delay-ms: 1000
+    defer-max-ms: 30000
+    # 没有配置规则的渠道不限流。额度是多个应用实例共用的一份
+    rules:
+      EMAIL:
+        rate: 50
+        interval-ms: 1000
+      SMS:
+        rate: 20
+        interval-ms: 1000
+  # 定时提醒：扫描 patent_fee 表，给到了提醒节点的专利年费生成通知请求
+  remind:
+    # 每天几点扫一次。也可以随时用 POST /admin/remind/scan 手动触发
+    cron: "0 0 9 * * *"
+    # 提前几天提醒。到了最近的那个节点就提醒一次；当天没扫成，下次扫到会补发
+    ahead-days: 1, 7, 30
+    # 用哪些模板提醒。邮件模板发给 owner_email，短信模板发给 owner_phone
+    templates: PATENT_FEE_DUE_EMAIL, PATENT_FEE_DUE_SMS
+    # 一轮最多处理多少条
+    batch-size: 100
+  # 夜间屏蔽：这段时间里的非紧急通知推迟到结束时间再发，紧急通知（模板的 urgent = 1）不受影响
+  quiet-hours:
+    # 运行时可以用 PUT /admin/quiet-hours/config 改，不用重启
+    enabled: true
+    start: "22:00"
+    end: "08:00"
   # 故障注入开关：只用于测试，平时保持 false
   fault:
     # 写完两张表、事务提交前抛异常

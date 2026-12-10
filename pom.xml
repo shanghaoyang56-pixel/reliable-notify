@@ -28,6 +28,9 @@
         <!-- 2.3.6 内部对应 rocketmq-client 5.3.2，和 docker-compose 里的 Broker 版本一致 -->
         <rocketmq-spring.version>2.3.6</rocketmq-spring.version>
         <springdoc.version>2.10.1</springdoc.version>
+        <!-- 3.52.0 是 Redisson 3.x 的最后一个版本，默认对接 Spring Boot 3.5。
+             4.x 默认对接的是 Spring Boot 4.1（带的是 redisson-spring-data-41），和本项目的 Spring Boot 3.5 不匹配 -->
+        <redisson.version>3.52.0</redisson.version>
     </properties>
 
     <dependencies>
@@ -63,6 +66,14 @@
             <groupId>org.apache.rocketmq</groupId>
             <artifactId>rocketmq-spring-boot-starter</artifactId>
             <version>${rocketmq-spring.version}</version>
+        </dependency>
+
+        <!-- Redis：定时任务的分布式锁、渠道限流、频次去重。
+             版本为什么锁 3.52.0 见上面 redisson.version 的注释 -->
+        <dependency>
+            <groupId>org.redisson</groupId>
+            <artifactId>redisson-spring-boot-starter</artifactId>
+            <version>${redisson.version}</version>
         </dependency>
 
         <!-- Swagger：不做前端管理后台，用接口文档代替 -->

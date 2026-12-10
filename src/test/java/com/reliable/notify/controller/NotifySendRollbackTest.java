@@ -1,6 +1,6 @@
 package com.reliable.notify.controller;
 
-import com.reliable.notify.MysqlIntegrationTestBase;
+import com.reliable.notify.IntegrationTestBase;
 import com.reliable.notify.dal.mysql.NotifyRequestMapper;
 import com.reliable.notify.dal.mysql.OutboxMessageMapper;
 import jakarta.annotation.Resource;
@@ -28,7 +28,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "rocketmq.name-server=127.0.0.1:19876"
 })
 @AutoConfigureMockMvc
-class NotifySendRollbackTest extends MysqlIntegrationTestBase {
+class NotifySendRollbackTest extends IntegrationTestBase {
 
     @Resource
     private MockMvc mockMvc;

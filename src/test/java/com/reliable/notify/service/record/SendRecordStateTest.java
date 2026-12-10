@@ -2,7 +2,7 @@ package com.reliable.notify.service.record;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.reliable.notify.MysqlIntegrationTestBase;
+import com.reliable.notify.IntegrationTestBase;
 import com.reliable.notify.channel.MockSmsFailKind;
 import com.reliable.notify.channel.MockSmsProperties;
 import com.reliable.notify.dal.dataobject.NotifyRequestDO;
@@ -47,7 +47,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "rocketmq.name-server=127.0.0.1:19876"
 })
 @AutoConfigureMockMvc
-class SendRecordStateTest extends MysqlIntegrationTestBase {
+class SendRecordStateTest extends IntegrationTestBase {
 
     private static final String SMS_TEMPLATE = "PATENT_FEE_DUE_SMS";
     private static final String PHONE = "13800000000";
@@ -93,10 +93,10 @@ class SendRecordStateTest extends MysqlIntegrationTestBase {
         // 一条还在等重试，一条发送中，一条已经成功
         SendRecordDO pending = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         SendRecordDO sending = transitionService.createPendingRecord(requestId, "SMS", "13800000001");
-        transitionService.markSending(sending.getId(), requestId, 1);
+        transitionService.markSending(sending.getId(), requestId);
         SendRecordDO success = transitionService.createPendingRecord(requestId, "SMS", "13800000002");
-        transitionService.markSending(success.getId(), requestId, 1);
-        transitionService.markSuccess(success.getId(), requestId);
+        int attempt = transitionService.markSending(success.getId(), requestId);
+        transitionService.markSuccess(success.getId(), requestId, attempt);
 
         sendRecordService.markDead(new OutboxPayload(requestId, "k"));
 
@@ -168,9 +168,9 @@ class SendRecordStateTest extends MysqlIntegrationTestBase {
     void testStaleSendingIsResetAndRepublished() {
         String requestId = insertRequest(List.of(PHONE, "13800000001"));
         SendRecordDO stale = transitionService.createPendingRecord(requestId, "SMS", PHONE);
-        transitionService.markSending(stale.getId(), requestId, 1);
+        transitionService.markSending(stale.getId(), requestId);
         SendRecordDO fresh = transitionService.createPendingRecord(requestId, "SMS", "13800000001");
-        transitionService.markSending(fresh.getId(), requestId, 1);
+        transitionService.markSending(fresh.getId(), requestId);
         // 把 stale 的更新时间拨到 10 分钟前：模拟消费者在发送途中崩溃，之后再也没回来
         sendRecordMapper.update(null, Wrappers.lambdaUpdate(SendRecordDO.class)
                 .eq(SendRecordDO::getId, stale.getId())

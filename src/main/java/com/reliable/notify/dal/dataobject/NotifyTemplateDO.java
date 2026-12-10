@@ -47,6 +47,11 @@ public class NotifyTemplateDO {
      */
     private Integer status;
 
+    /**
+     * 是否紧急：false 不紧急，true 紧急。紧急的通知不受夜间屏蔽影响
+     */
+    private Boolean urgent;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

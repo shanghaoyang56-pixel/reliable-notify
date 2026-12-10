@@ -3,7 +3,7 @@ package com.reliable.notify.controller;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jayway.jsonpath.JsonPath;
-import com.reliable.notify.MysqlIntegrationTestBase;
+import com.reliable.notify.IntegrationTestBase;
 import com.reliable.notify.dal.dataobject.NotifyRequestDO;
 import com.reliable.notify.dal.dataobject.OutboxMessageDO;
 import com.reliable.notify.dal.mysql.NotifyRequestMapper;
@@ -39,7 +39,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "rocketmq.name-server=127.0.0.1:19876"
 })
 @AutoConfigureMockMvc
-class NotifySendApiTest extends MysqlIntegrationTestBase {
+class NotifySendApiTest extends IntegrationTestBase {
 
     @Resource
     private MockMvc mockMvc;

@@ -10,8 +10,14 @@ import jakarta.annotation.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+
 import static com.reliable.notify.service.record.SendRecordStatus.DEAD;
 import static com.reliable.notify.service.record.SendRecordStatus.FAILED;
+import static com.reliable.notify.service.record.SendRecordStatus.FILTERED;
 import static com.reliable.notify.service.record.SendRecordStatus.PENDING;
 import static com.reliable.notify.service.record.SendRecordStatus.SENDING;
 import static com.reliable.notify.service.record.SendRecordStatus.SUCCESS;
@@ -21,6 +27,13 @@ import static com.reliable.notify.service.record.SendRecordStatus.SUCCESS;
  *
  * 这个类单独抽出来，是因为 Spring 的事务要经过代理才生效，同一个类里方法互相调用是不算数的。
  * 业务判断（要不要发、失败了怎么办）在 SendRecordServiceImpl 里，这里只管「安全地改状态」
+ *
+ * 抢到 SENDING 的线程会拿到一个号（这次是第几次尝试）。之后它改这条记录时都要带上这个号，条件里多一句
+ * AND attempts = 号。这个号是一道栅栏，挡的是下面这种情况：
+ * 线程 A 调用渠道时卡住（很长的 GC 停顿、网络抖动）→ 超时任务把记录重置成 PENDING，线程 B 重发，记录重新进入 SENDING
+ * → A 醒过来，拿着过时的结果来改状态。只判断 status = 'SENDING' 的话 A 能改成功：A 报的成功会盖住 B 还没出结果的发送；
+ * A 报的失败会把 B 正在进行的发送打回 PENDING，B 成功之后改不动状态，这条通知会被再发一次。
+ * 带上号之后 A 的号和 B 的号对不上，A 的写入被拒绝
  */
 @Service
 public class SendRecordTransitionService {
@@ -31,12 +44,16 @@ public class SendRecordTransitionService {
     private static final int REASON_MAX_LENGTH = 400;
     private static final int DETAIL_MAX_LENGTH = 1000;
 
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
     @Resource
     private SendRecordMapper sendRecordMapper;
     @Resource
     private SendRecordLogMapper sendRecordLogMapper;
     @Resource
     private OutboxWriter outboxWriter;
+    @Resource
+    private Clock clock;
 
     /**
      * 第一次处理这条消息：插入一条 PENDING 记录。
@@ -59,23 +76,29 @@ public class SendRecordTransitionService {
     /**
      * 抢占：PENDING → SENDING，尝试次数加一
      *
-     * @return false 表示没抢到，别的线程正在处理这条记录
+     * @return 这一次发送的号（1、2、3…），之后改这条记录的状态都必须带上它；没抢到返回 null
      */
     @Transactional(rollbackFor = Exception.class)
-    public boolean markSending(Long recordId, String requestId, int attempt) {
+    public Integer markSending(Long recordId, String requestId) {
         if (sendRecordMapper.markSending(recordId) == 0) {
-            return false;
+            return null;
         }
-        insertLog(recordId, requestId, PENDING.name(), SENDING.name(), "第 " + attempt + " 次调用渠道");
-        return true;
+        // 尝试次数是 SQL 里自增出来的，要读回来。上面的 UPDATE 已经锁住这一行，别的线程改不了，
+        // 所以在同一个事务里读到的就是自己这次抢占拿到的号
+        int attempt = sendRecordMapper.selectAttempts(recordId);
+        // 说「准备」而不是「调用」，是因为抢到之后还有几道发送前的检查，没通过的不会真的调用渠道
+        insertLog(recordId, requestId, PENDING.name(), SENDING.name(), "抢占成功，准备第 " + attempt + " 次调用渠道");
+        return attempt;
     }
 
     /**
      * 发送成功：SENDING → SUCCESS
+     *
+     * @param attempt 抢占时拿到的号
      */
     @Transactional(rollbackFor = Exception.class)
-    public void markSuccess(Long recordId, String requestId) {
-        if (sendRecordMapper.casStatus(recordId, SENDING.name(), SUCCESS.name(), null) == 0) {
+    public void markSuccess(Long recordId, String requestId, int attempt) {
+        if (sendRecordMapper.finishSending(recordId, SUCCESS.name(), null, attempt) == 0) {
             return;
         }
         insertLog(recordId, requestId, SENDING.name(), SUCCESS.name(), "发送成功");
@@ -83,17 +106,75 @@ public class SendRecordTransitionService {
 
     /**
      * 发送失败：可重试的退回 PENDING 等下一次投递，不可重试的直接标 FAILED
+     *
+     * @param attempt 抢占时拿到的号
      */
     @Transactional(rollbackFor = Exception.class)
-    public void markFailure(Long recordId, String requestId, boolean retryable, String failReason) {
+    public void markFailure(Long recordId, String requestId, int attempt, boolean retryable, String failReason) {
         String to = retryable ? PENDING.name() : FAILED.name();
-        if (sendRecordMapper.casStatus(recordId, SENDING.name(), to, TextUtils.truncate(failReason, REASON_MAX_LENGTH)) == 0) {
+        if (sendRecordMapper.finishSending(recordId, to, TextUtils.truncate(failReason, REASON_MAX_LENGTH), attempt) == 0) {
             return;
         }
         String detail = retryable
                 ? "可重试的失败，等 RocketMQ 重新投递。" + failReason
                 : "不可重试的失败，直接标 FAILED。" + failReason;
         insertLog(recordId, requestId, SENDING.name(), to, detail);
+    }
+
+    /**
+     * 被规则拦下（频次去重）：SENDING → FILTERED，到此为止
+     *
+     * @param attempt 抢占时拿到的号
+     * @param reason  拦下的原因，写进 fail_reason 和日志
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void markFiltered(Long recordId, String requestId, int attempt, String reason) {
+        if (sendRecordMapper.markFiltered(recordId, TextUtils.truncate(reason, REASON_MAX_LENGTH), attempt) == 0) {
+            return;
+        }
+        insertLog(recordId, requestId, SENDING.name(), FILTERED.name(), "被规则拦下，没有发送。" + reason);
+    }
+
+    /**
+     * 被限流：退回 PENDING，并写一条 outbox 消息，过了 delayMillis 毫秒再投递一次。
+     *
+     * 这里不走 RocketMQ 的消费重试，原因是重试次数有限（本项目只重试 3 次），渠道一直很忙的话，
+     * 一条消息重试几次都没排上就会被送进死信队列。限流是「等一等再发」，不是「发失败了」。
+     * 要等多久由调用方算（见 ChannelRateLimiter#nextDeferDelayMs）：越是被反复推迟，等得越久
+     *
+     * @param attempt 抢占时拿到的号
+     * @param reason  没能发送的原因，写进 fail_reason 和日志
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void deferForRateLimit(SendRecordDO record, int attempt, String reason, long delayMillis) {
+        defer(record, attempt, reason, LocalDateTime.now(clock).plus(Duration.ofMillis(delayMillis)));
+    }
+
+    /**
+     * 夜间屏蔽：退回 PENDING，到 retryAt 再投递一次
+     *
+     * @param attempt 抢占时拿到的号
+     * @param reason  没能发送的原因，写进 fail_reason 和日志
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void deferUntil(SendRecordDO record, int attempt, String reason, LocalDateTime retryAt) {
+        defer(record, attempt, reason, retryAt);
+    }
+
+    /**
+     * 推迟：SENDING → PENDING，并写一条到 retryAt 才能投递的 outbox 消息。
+     * 这一次没有调用渠道，所以尝试次数会被 deferSending 减回去；推迟次数加一
+     */
+    private void defer(SendRecordDO record, int attempt, String reason, LocalDateTime retryAt) {
+        if (sendRecordMapper.deferSending(record.getId(), TextUtils.truncate(reason, REASON_MAX_LENGTH), attempt) == 0) {
+            return;
+        }
+        // 推迟次数是 SQL 里自增出来的，这里用记录上的值加一算出「这是第几次」
+        int times = record.getDeferCount() != null ? record.getDeferCount() + 1 : 1;
+        insertLog(record.getId(), record.getRequestId(), SENDING.name(), PENDING.name(),
+                "第 " + times + " 次推迟：" + reason + "，" + TIME.format(retryAt) + " 再重新投递");
+        // 和改状态在同一个事务里：状态退回去了，就一定有一条消息会把它重新带回来
+        outboxWriter.insert(record.getRequestId(), null, record.getId(), retryAt);
     }
 
     /**
@@ -116,7 +197,8 @@ public class SendRecordTransitionService {
 
     /**
      * SENDING 超时：重置为 PENDING，并写一条 outbox 消息把它重新发一遍。
-     * 只有「刚好发完、还没来得及改状态就崩溃」的情况会走到这里，所以极小概率会重复发送，这是可以接受的代价
+     * 只有「刚好发完、还没来得及改状态就崩溃」的情况会走到这里，所以极小概率会重复发送，这是可以接受的代价。
+     * 重置之后原来的线程如果又回来改状态，会因为号对不上被拒绝，见类上的说明
      *
      * @return false 表示记录的状态已经变了，不需要重发
      */

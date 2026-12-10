@@ -49,6 +49,11 @@ public class SendRecordDO {
      */
     private Integer attempts;
 
+    /**
+     * 被推迟重投的次数：渠道限流、夜间屏蔽。下一次要等多久按它递增
+     */
+    private Integer deferCount;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

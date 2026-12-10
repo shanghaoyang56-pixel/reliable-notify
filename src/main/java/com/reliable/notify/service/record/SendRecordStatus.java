@@ -7,7 +7,8 @@ package com.reliable.notify.service.record;
  * 可重试的失败：SENDING → PENDING，等 RocketMQ 重新投递后再走一遍
  * 不可重试的失败：SENDING → FAILED，到此为止
  * 重试耗尽：PENDING → DEAD（由死信消费者处理），等人工补偿：DEAD → PENDING
- * 被规则拦下（频次去重等）：SENDING → FILTERED
+ * 被规则拦下（频次去重）：SENDING → FILTERED
+ * 这一次不发、稍后再发（渠道限流、夜间屏蔽）：SENDING → PENDING，同时写一条延迟的 outbox 消息把它重新带回来
  */
 public enum SendRecordStatus {
 

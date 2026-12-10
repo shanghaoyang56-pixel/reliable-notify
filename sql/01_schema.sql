@@ -4,6 +4,11 @@
 --   notify_template.uk_code          同一个模板编码只有一份
 --   notify_request.uk_biz_key        业务方 / 定时任务重复提交，会被数据库直接拒绝
 --   send_record.uk_request_receiver  同一条 MQ 消息重复投递，只会有一条发送记录（消费幂等）
+--   patent_fee.uk_patent_no          同一个专利号只有一条年费记录
+
+-- 这个文件是 UTF-8 编码的，里面有中文（列注释）。镜像自带的 mysql 客户端默认按 latin1 读脚本，
+-- 不声明字符集的话，中文会被错误转码后存进库，SHOW CREATE TABLE 里看到的全是乱码
+SET NAMES utf8mb4;
 
 CREATE DATABASE IF NOT EXISTS notify DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 
@@ -18,6 +23,7 @@ CREATE TABLE IF NOT EXISTS notify_template (
     content     TEXT         NOT NULL COMMENT '正文，支持 ${var} 占位',
     dedup_rule  JSON         NULL COMMENT '频次去重配置，例如 {"windowMinutes":60,"maxCount":3}；为空表示不去重',
     status      TINYINT      NOT NULL DEFAULT 0 COMMENT '状态：0 开启，1 停用',
+    urgent      TINYINT      NOT NULL DEFAULT 0 COMMENT '是否紧急：0 否，1 是。紧急的通知不受夜间屏蔽影响',
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -66,6 +72,7 @@ CREATE TABLE IF NOT EXISTS send_record (
     status      VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED',
     fail_reason VARCHAR(512) NOT NULL DEFAULT '' COMMENT '失败原因',
     attempts    INT          NOT NULL DEFAULT 0 COMMENT '实际调用渠道的次数',
+    defer_count  INT          NOT NULL DEFAULT 0 COMMENT '被推迟重投的次数：渠道限流、夜间屏蔽。下一次要等多久按它递增',
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -88,3 +95,23 @@ CREATE TABLE IF NOT EXISTS send_record_log (
     KEY idx_record_id (record_id),
     KEY idx_request_id (request_id)
 ) ENGINE = InnoDB COMMENT = '发送记录的状态变更日志，只追加不修改';
+
+-- 专利年费记录：演示用的业务数据。
+-- 真实项目里这张表属于业务系统（专利平台），不属于通知服务：业务系统自己扫描到期数据，再调 POST /notify/send。
+-- 这里放在同一个库里，是为了演示「定时任务 + 分布式锁 + 业务键唯一索引」这一组保证
+CREATE TABLE IF NOT EXISTS patent_fee (
+    id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    patent_no    VARCHAR(64)  NOT NULL COMMENT '专利号',
+    patent_name  VARCHAR(255) NOT NULL COMMENT '专利名称',
+    owner_name   VARCHAR(64)  NOT NULL COMMENT '负责人姓名',
+    owner_email  VARCHAR(128) NOT NULL DEFAULT '' COMMENT '负责人邮箱。为空表示这条记录不发邮件提醒',
+    owner_phone  VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '负责人手机号。为空表示这条记录不发短信提醒',
+    due_date     DATE         NOT NULL COMMENT '年费到期日',
+    paid         TINYINT      NOT NULL DEFAULT 0 COMMENT '是否已缴费：0 未缴，1 已缴。已缴费的不再提醒',
+    created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_patent_no (patent_no),
+    -- 扫描任务按「未缴费 + 到期日在一个范围内」找记录，走这个索引。InnoDB 的二级索引末尾自带主键，所以游标分页也用得上
+    KEY idx_paid_due_date (paid, due_date)
+) ENGINE = InnoDB COMMENT = '专利年费记录（演示用的业务数据）';

@@ -1,6 +1,7 @@
 package com.reliable.notify.service.outbox;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.boot.test.context.SpringBootTest;
 
 import java.time.Duration;
@@ -15,6 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 期望接口照常返回，Broker 恢复后积压的 outbox 全部发出
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@EnabledIfSystemProperty(named = "compose", matches = "true",
+        disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
 class BrokerOutageComposeTest extends ComposeTestBase {
 
     @Test

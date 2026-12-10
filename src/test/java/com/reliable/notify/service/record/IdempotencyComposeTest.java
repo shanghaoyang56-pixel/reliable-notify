@@ -5,6 +5,7 @@ import com.reliable.notify.controller.vo.SendRecordLogRespVO;
 import com.reliable.notify.controller.vo.SendRecordTraceRespVO;
 import com.reliable.notify.service.outbox.ComposeTestBase;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -27,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = "notify.fault.after-send-before-mark=true")
+@EnabledIfSystemProperty(named = "compose", matches = "true",
+        disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
 class IdempotencyComposeTest extends ComposeTestBase {
 
     /**

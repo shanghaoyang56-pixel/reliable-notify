@@ -82,6 +82,7 @@ public class NotifyTraceServiceImpl implements NotifyTraceService {
             recordTrace.setReceiver(sendRecord.getReceiver());
             recordTrace.setStatus(sendRecord.getStatus());
             recordTrace.setAttempts(sendRecord.getAttempts());
+            recordTrace.setDeferCount(sendRecord.getDeferCount());
             recordTrace.setFailReason(sendRecord.getFailReason());
             recordTrace.setContent(sendRecord.getContent());
             recordTrace.setCreatedAt(sendRecord.getCreatedAt());

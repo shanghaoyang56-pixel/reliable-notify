@@ -1,0 +1,116 @@
+package com.reliable.notify.service.ratelimit;
+
+import com.reliable.notify.channel.Channel;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+/**
+ * 被限流后「等多久再重投」的计算。不碰 Redis，只算数。
+ *
+ * 把随机源换成确定的值（setRandom），边界就是确定性的：不靠抽样、不靠运气，
+ * 每次跑都能验证「最小是多少、最大是多少、到不了哪里」
+ */
+class ChannelRateLimiterTest {
+
+    private RateLimitProperties properties;
+    private ChannelRateLimiter rateLimiter;
+
+    @BeforeEach
+    void setUp() {
+        // 默认配置：第 1 次等 1 秒，每再推迟一次翻一倍，涨到 30 秒为止
+        properties = new RateLimitProperties();
+        rateLimiter = new ChannelRateLimiter();
+        ReflectionTestUtils.setField(rateLimiter, "properties", properties);
+    }
+
+    @Test
+    void testLowerBoundIsTheBaseDelay() {
+        // 随机源永远取 0：等待时间正好是基准值
+        rateLimiter.setRandom(bound -> 0L);
+
+        long[] expectedByTimesDeferred = {1000, 2000, 4000, 8000, 16000, 30000, 30000};
+        for (int i = 0; i < expectedByTimesDeferred.length; i++) {
+            assertEquals(expectedByTimesDeferred[i], rateLimiter.nextDeferDelayMs(i + 1), "第 " + (i + 1) + " 次推迟");
+        }
+    }
+
+    @Test
+    void testUpperBoundNeverReachesTwiceTheBase() {
+        // 随机源永远取它能取到的最大值（bound - 1）：等待时间是基准值的 2 倍减 1，永远到不了 2 倍
+        rateLimiter.setRandom(bound -> bound - 1);
+
+        long[] expectedByTimesDeferred = {1999, 3999, 7999, 15999, 31999, 59999, 59999};
+        for (int i = 0; i < expectedByTimesDeferred.length; i++) {
+            assertEquals(expectedByTimesDeferred[i], rateLimiter.nextDeferDelayMs(i + 1), "第 " + (i + 1) + " 次推迟");
+        }
+    }
+
+    @Test
+    void testRandomSourceIsBoundedByTheBaseDelay() {
+        // 传给随机源的上界就是基准值本身，所以随机源不可能给出让结果达到 2 倍的数
+        List<Long> bounds = new ArrayList<>();
+        rateLimiter.setRandom(bound -> {
+            bounds.add(bound);
+            return 0L;
+        });
+
+        rateLimiter.nextDeferDelayMs(3);
+
+        assertEquals(List.of(4000L), bounds);
+    }
+
+    @Test
+    void testExtremeTimesDeferredDoNotOverflow() {
+        rateLimiter.setRandom(bound -> 0L);
+
+        // 推迟次数很大：一直按上限等，位移量封顶，不会溢出成负数
+        assertEquals(30000L, rateLimiter.nextDeferDelayMs(40));
+        assertEquals(30000L, rateLimiter.nextDeferDelayMs(Integer.MAX_VALUE));
+        // 推迟次数还没记上（0 或负数）：按第 1 次算
+        assertEquals(1000L, rateLimiter.nextDeferDelayMs(0));
+        assertEquals(1000L, rateLimiter.nextDeferDelayMs(-3));
+    }
+
+    @Test
+    void testZeroWhenStartingDelayIsNotPositive() {
+        // 起始时间配成 0 或负数：不等待，也不会因为上界不合法而抛异常
+        rateLimiter.setRandom(bound -> bound - 1);
+
+        properties.setDeferDelayMs(0);
+        assertEquals(0L, rateLimiter.nextDeferDelayMs(1));
+
+        properties.setDeferDelayMs(-5);
+        assertEquals(0L, rateLimiter.nextDeferDelayMs(5));
+    }
+
+    @Test
+    void testCapNeverFallsBelowStartingDelay() {
+        // 上限配得比起始时间还小：以起始时间为准，不然算出来的上界会是 0 或负数
+        properties.setDeferDelayMs(5000);
+        properties.setDeferMaxMs(1000);
+        rateLimiter.setRandom(bound -> bound - 1);
+
+        assertEquals(9999L, rateLimiter.nextDeferDelayMs(1));
+        assertEquals(9999L, rateLimiter.nextDeferDelayMs(10));
+    }
+
+    @Test
+    void testDescribeRule() {
+        assertNull(rateLimiter.describeRule(Channel.SMS), "没有配置规则的渠道");
+
+        RateLimitProperties.Rule rule = new RateLimitProperties.Rule();
+        rule.setRate(20);
+        rule.setIntervalMs(1000);
+        properties.setRules(Map.of(Channel.SMS, rule));
+
+        assertEquals("每 1000 毫秒最多 20 条", rateLimiter.describeRule(Channel.SMS));
+    }
+}
