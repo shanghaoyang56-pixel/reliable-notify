@@ -9,19 +9,27 @@ import com.reliable.notify.service.ratelimit.ChannelRateLimiter;
 import com.reliable.notify.service.ratelimit.RateLimitProperties;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
 import org.redisson.config.SingleServerConfig;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
@@ -41,7 +49,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  *
  * 这两组规则平时报错时会「放行」，所以只看「最后发没发出去」是测不出脚本写错的：
  * 脚本一报错就被当成 Redis 不可用，用例照样通过。这里的断言都要求规则真的起作用，
- * 例如「第 4 条必须被拦下」，脚本一错就不成立
+ * 例如「第 4 条必须被拦下」，脚本一错就不成立。
+ *
+ * 频次去重的用例把时钟换成了可以拨动的（见 useAdjustableClock），窗口边界靠拨时钟来验证，不用真的等上几分钟
  */
 @Tag("mysql")
 // 只用到 Redis：把后台任务关掉（间隔调到 1 小时），NameServer 指向一个没人监听的端口
@@ -70,9 +80,23 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     private RateLimitProperties rateLimitProperties;
     @Resource
     private RedissonClient redissonClient;
+    /**
+     * 应用自己的时钟。用例里会把它换成可以拨动的，用完再换回来
+     */
+    @Resource
+    private Clock realClock;
+
+    private AdjustableClock clock;
+
+    @BeforeEach
+    void useAdjustableClock() {
+        clock = new AdjustableClock(Instant.parse("2026-01-01T00:00:00Z"));
+        ReflectionTestUtils.setField(frequencyDeduper, "clock", clock);
+    }
 
     @AfterEach
-    void restoreRateLimit() {
+    void restoreDefaults() {
+        ReflectionTestUtils.setField(frequencyDeduper, "clock", realClock);
         // 恢复成和 application.yml 一样的值，不影响同一个应用上下文里的其他用例
         rateLimitProperties.setEnabled(true);
         Map<Channel, RateLimitProperties.Rule> rules = new EnumMap<>(Channel.class);
@@ -178,7 +202,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     }
 
     // ====================================
-    // 频次去重
+    // 频次去重：上限
     // ====================================
 
     @Test
@@ -186,41 +210,127 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
         NotifyTemplateDO template = smsTemplate();
         String phone = "13800000001";
 
-        List<DedupTicket> tickets = new ArrayList<>();
         for (long recordId = 101; recordId <= 103; recordId++) {
-            DedupTicket ticket = frequencyDeduper.reserve(template, phone, recordId);
-            assertTrue(ticket.allowed(), "第 " + (recordId - 100) + " 条应该放行");
-            tickets.add(ticket);
+            assertTrue(reserve(template, phone, recordId), "第 " + (recordId - 100) + " 条应该放行");
         }
         DedupTicket blocked = frequencyDeduper.reserve(template, phone, 104L);
         assertFalse(blocked.allowed(), "第 4 条应该被拦下");
         assertTrue(blocked.reason().contains("最多发 " + SMS_MAX_COUNT + " 条"), blocked.reason());
 
-        // 名额 = 集合大小，集合里就是占掉名额的那三条发送记录。被拦下的那条不在里面
+        // 名额 = 窗口内的成员数，集合里就是占掉名额的那三条发送记录。被拦下的那条不在里面
         assertEquals(Set.of("101", "102", "103"), countedIds(phone));
-        // 过期时间设上了。没设的话这个接收人过了窗口还是永远发不出消息
-        assertTrue(remainMillis(phone) > 0, "计数集合应该有过期时间");
+        // 集合有过期时间，而且不会比窗口还长：窗口里最新的那条记录出了窗口，整个集合也就该没了
+        long remain = remainMillis(phone);
+        assertTrue(remain > 0 && remain <= 24 * 60 * 60 * 1000L, "集合的剩余过期时间应该在窗口长度之内，实际 " + remain);
 
         // 另一个手机号有自己的名额
-        assertTrue(frequencyDeduper.reserve(template, "13800000002", 201L).allowed());
+        assertTrue(reserve(template, "13800000002", 201L));
         assertEquals(Set.of("201"), countedIds("13800000002"));
     }
+
+    // ====================================
+    // 频次去重：滑动窗口
+    // ====================================
+
+    @Test
+    void testDedupWindowSlidesInsteadOfFlipping() {
+        // 规则：10 分钟内最多 3 条
+        NotifyTemplateDO template = templateWithRule(10, 3);
+        String phone = "13800000008";
+
+        // 0 分、5 分、5 分 01 秒各发一条，10 分钟内的 3 个名额用完
+        assertTrue(reserve(template, phone, 101L));
+        clock.advance(Duration.ofMinutes(5));
+        assertTrue(reserve(template, phone, 102L));
+        clock.advance(Duration.ofSeconds(1));
+        assertTrue(reserve(template, phone, 103L));
+        // 6 分：第 4 条被拦
+        clock.advance(Duration.ofSeconds(59));
+        assertFalse(reserve(template, phone, 104L), "窗口内已经有 3 条");
+
+        // 9 分 59 秒：第 1 条还没满 10 分钟，仍然被拦。
+        // 后面几条一直在刷新集合的过期时间，但第 1 条不会因此一直留着：决定它在不在窗口里的是它自己的时间
+        clock.advance(Duration.ofMinutes(3).plusSeconds(59));
+        assertFalse(reserve(template, phone, 104L), "第 1 条还不满 10 分钟");
+
+        // 10 分 00 秒 001 毫秒：第 1 条单独出了窗口，让出一个名额。不用等整个窗口一起翻页
+        clock.advance(Duration.ofSeconds(1).plusMillis(1));
+        assertTrue(reserve(template, phone, 104L), "第 1 条满 10 分钟了，应该让出一个名额");
+        assertEquals(Set.of("102", "103", "104"), countedIds(phone), "另外两条还在窗口里");
+        assertFalse(reserve(template, phone, 105L), "只让出了一个名额，第 5 条仍然被拦");
+
+        // 15 分 01 秒 001 毫秒：第 2 条、第 3 条都出了窗口，第 4 条（10 分 00 秒发的）还在
+        clock.advance(Duration.ofMinutes(5).plusSeconds(1));
+        assertTrue(reserve(template, phone, 105L));
+        assertTrue(reserve(template, phone, 106L));
+        assertFalse(reserve(template, phone, 107L));
+        assertEquals(Set.of("104", "105", "106"), countedIds(phone));
+    }
+
+    @Test
+    void testDedupNeverAllowsMoreThanMaxInAnyWindow() {
+        // 把「T 分钟内最多 N 次」这句话直接写成断言：不管怎么挑时间发，
+        // 以任何一条被放行的发送为终点、往前数 T 分钟，这段里被放行的都不会超过 N 条。
+        // 固定窗口做不到这一点：上一个窗口的末尾发满 N 条、下一个窗口的开头再发满 N 条，两分钟内就是 2N 条。
+        // 发送时间用固定种子产生，每次跑的序列都一样
+        NotifyTemplateDO template = templateWithRule(10, 3);
+        String phone = "13800000009";
+        long windowMillis = 10 * 60_000L;
+        Random random = new Random(20261210L);
+
+        List<Long> allowedAt = new ArrayList<>();
+        int blocked = 0;
+        for (long recordId = 1000; recordId < 1200; recordId++) {
+            // 每隔 0 ~ 59 秒发一次，一共 200 次，跨约一个半小时
+            clock.advance(Duration.ofMillis(random.nextInt(60_000)));
+            if (reserve(template, phone, recordId)) {
+                allowedAt.add(clock.millis());
+            } else {
+                blocked++;
+            }
+        }
+
+        assertTrue(blocked > 0, "200 次里应该有被拦下的");
+        assertTrue(allowedAt.size() > SMS_MAX_COUNT, "跨了多个窗口，放行的应该不止一批");
+        for (int i = 0; i < allowedAt.size(); i++) {
+            long end = allowedAt.get(i);
+            int inWindow = 0;
+            for (long sentAt : allowedAt) {
+                if (sentAt > end - windowMillis && sentAt <= end) {
+                    inWindow++;
+                }
+            }
+            assertTrue(inWindow <= SMS_MAX_COUNT,
+                    "往前数 10 分钟，这段里放行了 " + inWindow + " 条，超过了上限 " + SMS_MAX_COUNT);
+        }
+        assertTrue(countedIds(phone).size() <= SMS_MAX_COUNT, "集合里只剩还在窗口内的记录");
+    }
+
+    // ====================================
+    // 频次去重：同一条记录只计一次
+    // ====================================
 
     @Test
     void testDedupCountsTheSameRecordOnlyOnce() {
         // 同一条发送记录重试、被重新投递多少次，在这个窗口里都只占一个名额
-        NotifyTemplateDO template = smsTemplate();
+        NotifyTemplateDO template = templateWithRule(10, 3);
         String phone = "13800000003";
 
-        for (int i = 1; i <= 5; i++) {
-            assertTrue(frequencyDeduper.reserve(template, phone, 301L).allowed(), "同一条记录第 " + i + " 次占名额都应该放行");
-        }
-        assertEquals(Set.of("301"), countedIds(phone), "重试了多次，名额只占 1 个");
+        assertTrue(reserve(template, phone, 301L));
+        // 9 分钟后这条记录重试：放行，不占新的名额，占名额的时间更新成现在
+        clock.advance(Duration.ofMinutes(9));
+        assertTrue(reserve(template, phone, 301L));
+        assertEquals(Set.of("301"), countedIds(phone), "重试了，名额仍然只有 1 个");
 
         // 名额没有被重试用掉：还能再发 2 条别的记录，第 4 条才被拦
-        assertTrue(frequencyDeduper.reserve(template, phone, 302L).allowed());
-        assertTrue(frequencyDeduper.reserve(template, phone, 303L).allowed());
-        assertFalse(frequencyDeduper.reserve(template, phone, 304L).allowed());
+        assertTrue(reserve(template, phone, 302L));
+        assertTrue(reserve(template, phone, 303L));
+        assertFalse(reserve(template, phone, 304L));
+        assertEquals(Set.of("301", "302", "303"), countedIds(phone));
+
+        // 10 分 01 秒：301 第一次占名额是 0 分，但它实际发出去是 9 分，名额按最近一次发送算，还在窗口里
+        clock.advance(Duration.ofMinutes(1).plusSeconds(1));
+        assertFalse(reserve(template, phone, 304L), "301 的名额还在窗口里");
         assertEquals(Set.of("301", "302", "303"), countedIds(phone));
     }
 
@@ -228,17 +338,25 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     void testDedupCountsTheSameRecordOnceEvenIfTheFirstSendNeverCameBack() {
         // 发送途中消费者崩溃：名额没人归还。超时任务重置之后这条记录被重新投递，
         // 再来占名额时不能又占一个，不然一条通知会吃掉两个名额
-        NotifyTemplateDO template = smsTemplate();
+        NotifyTemplateDO template = templateWithRule(10, 3);
         String phone = "13800000004";
 
-        assertTrue(frequencyDeduper.reserve(template, phone, 401L).allowed());
-        assertTrue(frequencyDeduper.reserve(template, phone, 401L).allowed(), "同一条记录重新投递，应该直接放行");
+        assertTrue(reserve(template, phone, 401L));
+        clock.advance(Duration.ofMinutes(1));
+        assertTrue(reserve(template, phone, 401L), "同一条记录重新投递，应该直接放行");
         assertEquals(Set.of("401"), countedIds(phone));
+        assertTrue(reserve(template, phone, 402L));
+        assertTrue(reserve(template, phone, 403L));
+        assertFalse(reserve(template, phone, 404L));
     }
+
+    // ====================================
+    // 频次去重：归还名额
+    // ====================================
 
     @Test
     void testDedupReleasesSlotAndReleaseIsIdempotent() {
-        NotifyTemplateDO template = smsTemplate();
+        NotifyTemplateDO template = templateWithRule(10, 3);
         String phone = "13800000005";
 
         DedupTicket ticket = frequencyDeduper.reserve(template, phone, 501L);
@@ -252,27 +370,32 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
         assertEquals(Set.of(), countedIds(phone));
 
         // 名额还回去之后又能发
-        assertTrue(frequencyDeduper.reserve(template, phone, 501L).allowed());
+        assertTrue(reserve(template, phone, 501L));
     }
 
     @Test
     void testDedupReleaseDoesNotResurrectExpiredCollection() {
-        NotifyTemplateDO template = smsTemplate();
+        NotifyTemplateDO template = templateWithRule(10, 3);
         String phone = "13800000006";
         DedupTicket ticket = frequencyDeduper.reserve(template, phone, 601L);
 
-        // 窗口已经结束，集合过期了。这时再归还不应该把集合重新建出来：
-        // 一个没有过期时间的空集合会一直留在 Redis 里
+        // 窗口早就过了。这时再归还不应该把集合重新建出来：一个没有过期时间的集合会一直留在 Redis 里
+        clock.advance(Duration.ofMinutes(30));
         redissonClient.getBucket(DEDUP_KEY_PREFIX + phone).delete();
         ticket.release();
 
         assertEquals(Set.of(), countedIds(phone));
+        assertFalse(redissonClient.getBucket(DEDUP_KEY_PREFIX + phone).isExists(), "归还之后不应该留下集合");
     }
+
+    // ====================================
+    // 频次去重：并发
+    // ====================================
 
     @Test
     void testDedupIsAtomicUnderConcurrency() throws Exception {
         // 20 个线程同时给同一个手机号下 20 条不同的发送记录占名额：恰好只有 3 条能占到。
-        // 如果「加入集合」和「数大小」不是原子的，会有多于 3 个线程都看到「还没到上限」
+        // 「数窗口内的名额」和「加入集合」如果不是在同一段脚本里，两个线程会同时看到「还没到上限」然后都放行
         NotifyTemplateDO template = smsTemplate();
         String phone = "13800000007";
         int threadCount = 20;
@@ -313,21 +436,65 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
         // 规则写坏了：宁可多发，也不能因为一条错误的规则把通知全拦下
         NotifyTemplateDO broken = smsTemplate();
         broken.setDedupRule("not a json");
-        assertTrue(frequencyDeduper.reserve(broken, "13800000008", 1L).allowed());
+        assertTrue(reserve(broken, "13800000010", 1L));
         broken.setDedupRule("{\"windowMinutes\":10,\"maxCount\":0}");
-        assertTrue(frequencyDeduper.reserve(broken, "13800000008", 1L).allowed());
+        assertTrue(reserve(broken, "13800000010", 1L));
     }
 
     // ====================================
     // 辅助方法
     // ====================================
 
+    /**
+     * 可以拨动的时钟。只在测试里用
+     */
+    private static final class AdjustableClock extends Clock {
+
+        private Instant instant;
+
+        private AdjustableClock(Instant start) {
+            this.instant = start;
+        }
+
+        /**
+         * 把时间往前拨 length
+         */
+        private void advance(Duration length) {
+            instant = instant.plus(length);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
+    }
+
     private static NotifyTemplateDO smsTemplate() {
+        return templateWithRule(1440, SMS_MAX_COUNT);
+    }
+
+    private static NotifyTemplateDO templateWithRule(int windowMinutes, int maxCount) {
         NotifyTemplateDO template = new NotifyTemplateDO();
         template.setCode("PATENT_FEE_DUE_SMS");
-        // 和 sql/02_init_data.sql 里短信模板的规则一致
-        template.setDedupRule("{\"windowMinutes\":1440,\"maxCount\":3}");
+        template.setDedupRule("{\"windowMinutes\":" + windowMinutes + ",\"maxCount\":" + maxCount + "}");
         return template;
+    }
+
+    /**
+     * @return 这次发送有没有被放行
+     */
+    private boolean reserve(NotifyTemplateDO template, String phone, Long recordId) {
+        return frequencyDeduper.reserve(template, phone, recordId).allowed();
     }
 
     private static RateLimitProperties.Rule rule(long rate, long intervalMs) {
@@ -345,7 +512,8 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
      * @return 这个手机号在窗口内占了名额的发送记录 ID
      */
     private Set<String> countedIds(String phone) {
-        Set<String> ids = redissonClient.<String>getSet(DEDUP_KEY_PREFIX + phone, StringCodec.INSTANCE).readAll();
+        Collection<String> ids = redissonClient.<String>getScoredSortedSet(DEDUP_KEY_PREFIX + phone, StringCodec.INSTANCE)
+                .readAll();
         return ids == null ? Set.of() : new HashSet<>(ids);
     }
 

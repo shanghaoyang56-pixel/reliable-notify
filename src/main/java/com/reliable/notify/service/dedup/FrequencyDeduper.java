@@ -10,19 +10,32 @@ import org.redisson.client.RedisException;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.util.List;
 
 /**
- * 频次去重：同一个接收人、同一个模板，在一段时间窗口内最多发 N 次。规则来自模板的 dedup_rule。
+ * 频次去重：同一个接收人、同一个模板，任意 T 分钟内最多发 N 次。规则来自模板的 dedup_rule。
  *
- * Redis 里每个「模板 + 接收人」是一个集合，过期时间挂在集合上。集合的成员是窗口内已经占掉名额的发送记录 ID，
- * 名额数就是集合的大小。按发送记录 ID 计数，保证的是：同一条发送记录不管被重试、被重新投递多少次，都只占一个名额。
- * 如果只做一个计数器、每次发送前都加一，一条短信重试 3 次就把这个接收人的额度用光了，后面正常的消息会被误判成「发得太频繁」
+ * Redis 里每个「模板 + 接收人」是一个有序集合（ZSET）：成员是发送记录的 ID，分数是这条记录占名额的时间（毫秒）。
+ * 窗口内已占的名额数，就是分数落在「最近 T 分钟」里的成员数。
+ *
+ * 占名额的整个过程是一段 Lua 脚本。Redis 执行脚本时不会穿插别的命令，所以下面四步是原子的：
+ *   1. 把分数早于「现在 − T」的成员删掉，它们已经出了窗口
+ *   2. 这条记录已经在集合里：不算新的名额，只把时间更新成现在
+ *   3. 窗口内的成员数已经到 N：拒绝
+ *   4. 否则加入集合
+ * 如果拆成几条命令，两个线程可能同时看到「已经有 N − 1 条」然后都放行，结果发出 N + 1 条
+ *
+ * 这是滑动窗口，不是固定窗口：某一条满了 T 分钟就单独让出名额，不用等整个窗口一起翻页，
+ * 所以不会出现「上一分钟发满 N 条、下一分钟又发满 N 条」。集合的过期时间每次都会刷新，
+ * 但旧记录不会因此一直留着：决定一条记录还在不在窗口里的是它的分数，不是集合的过期时间
+ *
+ * 按发送记录 ID 计数，保证的是同一条发送记录不管被重试、被重新投递多少次，都只占一个名额。
+ * 如果每次发送前都加一，一条短信重试 3 次就把这个接收人的额度用光了，后面正常的消息会被误判成「发得太频繁」
  *
  * 名额是「先占后还」的：发送前先占住，发送失败再还回去。失败的通知没有打扰到用户，不该占着名额
  *
- * 窗口是从第一条开始算的固定窗口，不是滑动窗口，所以窗口交界处可能比上限多发了接近一倍。对「别给用户发太多」
- * 这个目的来说够用；滑动窗口要记录每次发送的时间戳，成本高得多
+ * 「现在」取的是应用自己的时钟（测试里可以换成固定的），不是 Redis 服务器的时间，所以多实例部署时依赖各机器的时钟基本同步
  */
 @Slf4j
 @Component
@@ -31,34 +44,43 @@ public class FrequencyDeduper {
     private static final String KEY_PREFIX = "notify:dedup:";
 
     /**
-     * 把一条发送记录加进集合，并判断名额够不够。两步必须在 Redis 里原子完成：
-     * 拆成「先数集合大小、再比较、再加」的话，两个线程同时给同一个接收人发消息，会都看到「还没到上限」然后都放行
+     * 参数：ARGV[1] 现在的时间（毫秒）、ARGV[2] 窗口长度（毫秒）、ARGV[3] 上限 N、ARGV[4] 发送记录 ID
+     *
+     * @return 1 表示放行，0 表示超过了上限
      */
     private static final String RESERVE_SCRIPT = """
-            local added = redis.call('SADD', KEYS[1], ARGV[1])
-            if added == 0 then
-                -- 这条记录在这个窗口里已经占过名额了（上一次发送失败之后的重试）：不再占新的，直接放行
+            local now = tonumber(ARGV[1])
+            local window = tonumber(ARGV[2])
+            local maxCount = tonumber(ARGV[3])
+            local member = ARGV[4]
+
+            -- 1. 出了窗口的记录让出名额
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+
+            -- 2. 这条记录已经在窗口里了：上一次发送失败之后的重试，或者发送途中崩溃之后的重新投递。不算新的名额
+            if redis.call('ZSCORE', KEYS[1], member) then
+                redis.call('ZADD', KEYS[1], now, member)
+                redis.call('PEXPIRE', KEYS[1], window)
                 return 1
             end
-            local size = redis.call('SCARD', KEYS[1])
-            if size > tonumber(ARGV[2]) then
-                -- 超过上限：把刚加进去的这一条移除，集合里仍然是「已经占掉的名额」
-                redis.call('SREM', KEYS[1], ARGV[1])
+
+            -- 3. 窗口内的名额已经满了
+            if redis.call('ZCARD', KEYS[1]) >= maxCount then
                 return 0
             end
-            if size == 1 then
-                -- 这个窗口的第一条：设过期时间。和上面的 SADD 在同一段脚本里，不会出现「加了名额却没设过期时间」的集合
-                redis.call('PEXPIRE', KEYS[1], ARGV[3])
-            end
+
+            -- 4. 占一个名额
+            redis.call('ZADD', KEYS[1], now, member)
+            redis.call('PEXPIRE', KEYS[1], window)
             return 1
             """;
 
     /**
-     * 归还名额：把这条发送记录从集合里移除。记录不在集合里时 SREM 什么都不做，
+     * 归还名额：把这条发送记录从集合里移除。记录不在集合里时 ZREM 什么都不做，
      * 所以重复归还、或者窗口已经过期之后再归还，都不会出问题
      */
     private static final String RELEASE_SCRIPT = """
-            redis.call('SREM', KEYS[1], ARGV[1])
+            redis.call('ZREM', KEYS[1], ARGV[1])
             return 1
             """;
 
@@ -66,6 +88,8 @@ public class FrequencyDeduper {
     private RedissonClient redissonClient;
     @Resource
     private ObjectMapper objectMapper;
+    @Resource
+    private Clock clock;
 
     /**
      * 为一次发送占名额
@@ -83,7 +107,8 @@ public class FrequencyDeduper {
         try {
             Long reserved = script().eval(RScript.Mode.READ_WRITE, RESERVE_SCRIPT,
                     RScript.ReturnType.INTEGER, List.of(key),
-                    member, String.valueOf(rule.maxCount()), String.valueOf(rule.windowMillis()));
+                    String.valueOf(clock.millis()), String.valueOf(rule.windowMillis()),
+                    String.valueOf(rule.maxCount()), member);
             if (reserved != null && reserved == 1L) {
                 return DedupTicket.reserved(() -> release(key, member));
             }
@@ -121,7 +146,7 @@ public class FrequencyDeduper {
             }
             return rule;
         } catch (Exception ex) {
-            // 规则写坏了：宁可多发，也不要因为一条错误的规则把通知全部拦下
+            // 规则写坏了：宁可多发，也不能因为一条错误的规则把通知全部拦下
             log.warn("[parseRule][模板 {} 的 dedup_rule 不合法，按不去重处理：{}]", template.getCode(), template.getDedupRule());
             return null;
         }

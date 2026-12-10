@@ -478,7 +478,7 @@ class SendRecordConsumeTest extends IntegrationTestBase {
      * @return 这个手机号在频次去重的窗口里，占了名额的发送记录 ID
      */
     private Set<String> countedIdsOf(String phone) {
-        return new HashSet<>(redissonClient.<String>getSet(
+        return new HashSet<>(redissonClient.<String>getScoredSortedSet(
                 "notify:dedup:" + SMS_TEMPLATE + ":" + phone, StringCodec.INSTANCE).readAll());
     }
 
