@@ -148,9 +148,10 @@ public abstract class ComposeTestBase {
     /**
      * 发一条预热消息，等它发送成功之后用例才开始。
      *
-     * Broker 是新起的时候 Topic 还不存在，消费者启动时查不到它的路由，要等到下一次路由刷新（30 秒一次）
-     * 和重新负载（20 秒一次）之后才开始消费。不预热的话，全新环境里第一个用例的消息会平白多等几十秒，用例时过时不过。
-     * Topic 在第一条消息发出时自动创建，所以之后的用例类不会再遇到这个问题，预热只要几百毫秒
+     * 用例自己会对「多久之内发送成功」限时，而应用刚启动时第一条消息明显更慢：类要现加载、JIT 还没热身。
+     * 所以先用一条不计入断言的消息把整条链路走一遍，之后用例里的消息才是稳态的速度。
+     * 预热还顺带兜住一种情况：应用抢在预建 Topic 的容器跑完之前启动（见 docker/rocketmq/create-topics.sh），
+     * 这时消费者要多等二十多秒才开始消费。多等的是预热消息，不是用例的消息
      */
     private void warmUpPipeline() throws Exception {
         String receiver = uniqueReceiver("warmup");

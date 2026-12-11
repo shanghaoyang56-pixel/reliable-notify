@@ -108,8 +108,9 @@ def warm_up(base, args, run_id, container):
     """
     正式计时之前先发一条通知，等它发送成功。
 
-    全新环境里 Topic 要等第一条消息发出才被创建，消费者还要等下一次路由刷新才开始消费，最多晚几十秒。
-    不先预热的话，这一组里最早的消息会平白多等这么久，端到端延迟就不准了
+    应用刚启动时第一条消息明显更慢：类要现加载、JIT 还没热身。另外，要是应用抢在预建 Topic 的容器
+    跑完之前启动（见 docker/rocketmq/create-topics.sh），消费者要多等二十多秒才开始消费。
+    不先预热的话，这些等待会算进这一组最早的消息里，端到端延迟就不准了
     """
     is_sms = args.template.endswith("SMS")
     if is_sms:

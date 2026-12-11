@@ -89,6 +89,22 @@ services:
       # 挂上去 Broker 没有写权限。所以消息存在容器的可写层：stop / start / restart 之后还在，
       # docker compose down 重建容器时才会清空，本地开发足够
 
+  # 预建应用用到的 Topic。一次性容器：建完就退出，退出码 0 表示成功（docker compose ps -a 里能看到）。
+  # 不预建的话，全新环境里的第一条通知要多等二十多秒才开始处理，原因见 docker/rocketmq/create-topics.sh。
+  # 主 Topic 在环境启动后 10 到 16 秒建好，三个都建好并确认过要 20 秒左右。想等它跑完再启动应用：
+  #   docker compose wait rocketmq-topic-init
+  rocketmq-topic-init:
+    image: apache/rocketmq:5.3.2
+    container_name: notify-rocketmq-topic-init
+    # 不启动 Broker，只跑建 Topic 的脚本。脚本自带重试，所以不用等 Broker 变成可用再启动这个容器
+    entrypoint: ["sh", "/init/create-topics.sh"]
+    depends_on:
+      - rocketmq-namesrv
+      - rocketmq-broker
+    volumes:
+      - ./docker/rocketmq/create-topics.sh:/init/create-topics.sh:ro
+    restart: "no"
+
   # 本地收邮件的测试邮箱：应用把邮件发到 1025，打开 http://localhost:8025 就能看到
   mailpit:
     image: axllent/mailpit

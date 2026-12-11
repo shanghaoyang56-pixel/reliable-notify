@@ -55,14 +55,15 @@ flowchart LR
 ## 快速开始
 
 ```bash
-docker compose up -d        # MySQL、Redis、RocketMQ（NameServer + Broker）、Mailpit
+docker compose up -d        # MySQL、Redis、RocketMQ（NameServer + Broker）、Mailpit，外加预建 Topic 的一次性容器
 mvn spring-boot:run
 ```
 
 - 接口文档（Swagger）：<http://127.0.0.1:9100/swagger-ui.html>
 - 本地收件箱（Mailpit）：<http://localhost:8025>。它默认只保留最新的 500 封邮件
 - 应用端口默认是 9100。想改端口，把 `.env.example` 复制成 `.env` 再改
-- 第一次启动（或者 `docker compose down` 之后的第一次）提交的通知，可能要等几十秒才被处理，原因见「已知限制」。不是出了问题，等一下再查链路就好
+- 环境启动时，一次性容器 `rocketmq-topic-init` 会把应用用到的 Topic 预先建好，建完就退出。不预建的话，全新环境里的第一条通知要多等二十多秒才开始处理：消费者启动时查不到还不存在的 Topic，要等 RocketMQ 的下一次路由刷新。实测全新环境里启动应用后立刻提交一条通知，从提交到发送成功是 1.3 到 1.7 秒，预建之前是 21 秒多。
+- 主 Topic 在环境启动后 10 到 16 秒建好，通常比 `mvn spring-boot:run` 把应用启动起来快。想确定它已经跑完，先执行 `docker compose wait rocketmq-topic-init`，它会等到容器退出并打印退出码，0 表示成功。
 
 ### 接口一览
 
@@ -239,7 +240,7 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 
 - 站内信渠道没有实现，只做了邮件和 mock 短信。
 - 短信是 mock 渠道，不接真实短信商。
-- **全新环境里的第一批通知会晚几十秒才被处理。** Broker 是新起的时候 Topic 还不存在，消费者启动时查不到它的路由，要等到下一次路由刷新（30 秒一次）和重新负载（20 秒一次）之后才开始消费。Topic 在第一条消息发出时自动创建，之后再启动应用就没有这个问题。`docker compose down` 之后 Broker 的数据会清空，下次启动又会遇到。
+- 应用刚启动时，第一条通知比之后的慢：全新环境里实测是 1.3 到 1.7 秒，之后只要不堆积，端到端延迟在半秒以内。
 - 一条通知在消费时要提交 4 次事务。本机 Docker 环境下，消费、发送这一段持续每秒能处理约 123 条（单秒峰值 160 多条）；提交得比这快就会在 outbox 和 MQ 里排队，端到端延迟随之变长。
 - 被限流推迟的消息要等退避时间到了才回来，这段时间配额是空着的。实测限 20 条每秒、积压 1400 多条时，实际每秒只发了 10.6 条，配额用了五成左右。
 - 渠道正常时，异步接口的延迟并不比同步接口低，因为它要等事务提交落盘。异步换来的是下游变慢或出故障时接口不受影响，以及不丢、可重试、可追踪。
