@@ -58,6 +58,10 @@ public abstract class IntegrationTestBase {
         registry.add("spring.datasource.password", MYSQL::getPassword);
         registry.add("spring.data.redis.host", REDIS::getHost);
         registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379).toString());
+        // 测试进程里同时缓存着十来个应用上下文（配置不同的测试类各一份），每个上下文都有自己的连接池，
+        // 空闲时也会把连接占满不放。应用默认的 30 个连接是给单个实例用的，放到这里 5 个上下文就把 MySQL 的
+        // 151 个连接占完了，后面的测试类全部报 Too many connections。测试用例本身最多同时用 8 个连接
+        registry.add("spring.datasource.hikari.maximum-pool-size", () -> "8");
         // 提醒任务不在测试里定时触发（cron 配成 "-" 就是关闭）：用例里直接调用扫描方法，
         // 免得测试恰好跑在 9 点，被一次意外的扫描干扰了对表里数据的断言
         registry.add("notify.remind.cron", () -> "-");

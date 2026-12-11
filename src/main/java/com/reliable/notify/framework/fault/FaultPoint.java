@@ -13,5 +13,11 @@ public enum FaultPoint {
     /**
      * MQ 已发送成功、outbox 还没改成 SENT。验证这种情况下消息会被重发（至少一次）
      */
-    AFTER_SEND_BEFORE_MARK
+    AFTER_SEND_BEFORE_MARK,
+
+    /**
+     * 写完 notify_request 和 outbox_message、事务提交之后。打开对应的开关后进程会立刻退出，
+     * 用来验证「写完库、转发器还没来得及投递，进程就被杀了」时消息不丢
+     */
+    AFTER_TX_COMMIT
 }

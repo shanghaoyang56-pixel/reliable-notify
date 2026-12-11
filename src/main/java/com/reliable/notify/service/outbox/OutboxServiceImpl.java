@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -36,8 +37,20 @@ public class OutboxServiceImpl implements OutboxService {
     @Value("${notify.outbox.backoff-max-seconds}")
     private int backoffMaxSeconds;
 
+    /**
+     * 转发一批消息。
+     *
+     * 隔离级别指定成 READ_COMMITTED，是为了不挡住接口。
+     * 数据库默认是 REPEATABLE READ，这时 selectNewBatch 的范围查询除了锁住匹配到的那几行，
+     * 还会锁住扫描范围边缘的间隙。而这个事务要一边发 MQ 一边持有这些锁，直到提交：
+     * 压测时量到过，批量 500 时事务中位数持续 600 多毫秒，期间接口往 outbox_message 插入新行全部在等这把锁，
+     * 接口 P95 被拖到 300 毫秒以上。READ_COMMITTED 下只锁真正匹配到的行，接口插新行不受影响。
+     *
+     * 对「至少一次」的语义没有影响：认领到的那几行仍然是 FOR UPDATE 锁住直到提交，别的实例进不来；
+     * 本事务提交之后新插入的行，下一轮才会被扫到
+     */
     @Override
-    @Transactional(rollbackFor = Exception.class, timeout = 30)
+    @Transactional(rollbackFor = Exception.class, timeout = 30, isolation = Isolation.READ_COMMITTED)
     public int relayBatch() {
         // 1. 认领一批。FOR UPDATE SKIP LOCKED：多个实例各拿各的行，谁也不会卡在别人正在处理的行上。
         //    这些行锁会一直持有到本方法的事务提交，所以别的实例不可能把同一行再发一遍

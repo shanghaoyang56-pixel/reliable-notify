@@ -9,6 +9,7 @@ import com.reliable.notify.dal.dataobject.NotifyTemplateDO;
 import com.reliable.notify.dal.mysql.NotifyRequestMapper;
 import com.reliable.notify.dal.mysql.NotifyTemplateMapper;
 import com.reliable.notify.framework.fault.FaultInjector;
+import com.reliable.notify.framework.fault.FaultPoint;
 import com.reliable.notify.service.outbox.OutboxWriter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,14 +21,18 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -110,6 +115,37 @@ class NotifyServiceImplTest {
         // 异常必须原样抛出去：抛出去，事务才会回滚，前一步写入的 notify_request 才会一起撤销。
         // 如果在这里 try/catch 把异常吞掉，就会留下「有请求、没有待投递消息」的脏数据
         assertThrows(DataIntegrityViolationException.class, () -> notifyService.send(reqVO()));
+    }
+
+    @Test
+    public void testSendRegistersCrashHookThatFiresOnlyAfterCommit() {
+        when(notifyTemplateMapper.selectOne(any())).thenReturn(template());
+        // 假装现在在事务里：登记「事务提交之后」才执行的动作
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            notifyService.send(reqVO());
+
+            // 恰好登记了一个。写库的过程中不触发，提交之后才触发：这样测出来的才是「写库之后崩溃」，
+            // 而不是事务回滚
+            List<TransactionSynchronization> synchronizations = TransactionSynchronizationManager.getSynchronizations();
+            assertEquals(1, synchronizations.size());
+            verify(faultInjector, never()).check(FaultPoint.AFTER_TX_COMMIT);
+            synchronizations.get(0).afterCommit();
+            verify(faultInjector).check(FaultPoint.AFTER_TX_COMMIT);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
+    public void testSendWithoutTransactionDoesNotRegisterCrashHook() {
+        // 不在事务里（比如单元测试直接调用这个方法）：没有可以登记的地方，不报错
+        when(notifyTemplateMapper.selectOne(any())).thenReturn(template());
+
+        notifyService.send(reqVO());
+
+        assertFalse(TransactionSynchronizationManager.isSynchronizationActive());
+        verify(faultInjector, never()).check(FaultPoint.AFTER_TX_COMMIT);
     }
 
     private static NotifyTemplateDO template() {

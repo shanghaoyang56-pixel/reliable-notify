@@ -71,6 +71,9 @@ class RateLimitComposeTest extends ComposeTestBase {
             }
             assertTrue(deferred > 0, "30 条短信挤在 5 条 / 秒的限额下，应该有消息被推迟过，实际 0 条");
             System.out.println("[ratelimit] 30 条短信，限流 5 条 / 秒，其中 " + deferred + " 条被推迟后发出");
+
+            // 5. 对账：被推迟过的记录每条也只发了 1 次
+            assertReconciled();
         } finally {
             // 不管断言过不过，都把限流恢复成 application.yml 里的值
             setRateLimit(true, 20);

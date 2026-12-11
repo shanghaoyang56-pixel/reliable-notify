@@ -3,6 +3,7 @@ package com.reliable.notify.service.record;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.reliable.notify.IntegrationTestBase;
+import com.reliable.notify.channel.MockSmsChannelHandler;
 import com.reliable.notify.channel.MockSmsFailKind;
 import com.reliable.notify.channel.MockSmsProperties;
 import com.reliable.notify.dal.dataobject.NotifyRequestDO;
@@ -41,9 +42,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 这里用短信渠道，mock 短信处理器不需要任何外部依赖
  */
 @Tag("mysql")
+// 基类里夜间屏蔽是关着的；这里再打开同步对照接口，验证它不写库、不进队列
 @SpringBootTest(properties = {
         "notify.outbox.scan-interval-ms=3600000",
         "notify.send-record.stale-check-interval-ms=3600000",
+        "notify.compare.sync-endpoint-enabled=true",
         "rocketmq.name-server=127.0.0.1:19876"
 })
 @AutoConfigureMockMvc
@@ -70,6 +73,8 @@ class SendRecordStateTest extends IntegrationTestBase {
     private MockSmsProperties mockSmsProperties;
     @Resource
     private ObjectMapper objectMapper;
+    @Resource
+    private MockSmsChannelHandler mockSmsChannelHandler;
 
     @AfterEach
     void cleanUp() {
@@ -236,6 +241,30 @@ class SendRecordStateTest extends IntegrationTestBase {
                         .content("{\"delayMs\": 10, \"failRate\": 1.5, \"failKind\": \"RETRYABLE\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.msg").value("failRate 不能大于 1"));
+    }
+
+    @Test
+    void testSyncCompareEndpoint() throws Exception {
+        // 同步对照接口：在请求线程里直接调渠道，什么都不写。压测时拿它和异步接口比接口延迟
+        mockMvc.perform(post("/notify/send-sync")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "bizKey": "compare:1",
+                                  "templateCode": "PATENT_FEE_DUE_SMS",
+                                  "receivers": ["13800000099"],
+                                  "params": {"patentName": "某种电池", "dueDate": "2027-01-10"}
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0));
+
+        // 渠道确实被调用了
+        assertEquals(1, mockSmsChannelHandler.sentCount("13800000099"));
+        // 三张表一行都没写
+        assertEquals(0L, notifyRequestMapper.selectCount(null).longValue());
+        assertEquals(0L, outboxMessageMapper.selectCount(null).longValue());
+        assertEquals(0L, sendRecordMapper.selectCount(null).longValue());
     }
 
     // ====================================

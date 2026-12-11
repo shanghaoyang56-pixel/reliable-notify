@@ -49,6 +49,7 @@ import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -403,8 +404,10 @@ class SendRecordConsumeTest extends IntegrationTestBase {
                         .eq(OutboxMessageDO::getRequestId, second)
                         .orderByAsc(OutboxMessageDO::getId));
         assertEquals(2, retries.size());
-        assertTrue(retries.get(1).getNextRetryAt().isAfter(retries.get(0).getNextRetryAt()),
-                "第二次推迟应该比第一次等得久");
+        // outbox 的投递时间只精确到秒：第一次等 1~2 秒、第二次等 2~4 秒，落在同一秒里是正常的，但不能更早
+        assertFalse(retries.get(1).getNextRetryAt().isBefore(retries.get(0).getNextRetryAt()),
+                "第二次推迟应该等得更久，至少不会更早。第一次：" + retries.get(0).getNextRetryAt()
+                        + "，第二次：" + retries.get(1).getNextRetryAt());
     }
 
     private OutboxMessageDO outboxOf(String requestId) {

@@ -77,6 +77,9 @@ class DeadLetterComposeTest extends ComposeTestBase {
         NotifyTraceRespVO trace = getTrace(requestId);
         assertEquals(2, trace.getOutbox().size());
         assertTrue(trace.getOutbox().get(1).getPayload().contains("\"recordId\":" + dead.getId()));
+
+        // 6. 对账：一条通知、一条 SUCCESS 的记录。前面失败的那几次没有真正发到用户手上，这个手机号只收到 1 条
+        assertReconciled();
     }
 
     @AfterEach

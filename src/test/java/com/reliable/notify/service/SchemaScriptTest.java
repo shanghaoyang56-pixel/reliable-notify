@@ -59,6 +59,20 @@ class SchemaScriptTest extends IntegrationTestBase {
     }
 
     @Test
+    void testTimestampsHaveMillisecondPrecision() {
+        // 压测时「端到端延迟」= 发送成功日志的时间 − 请求落库的时间。这两列只精确到秒的话量不出来
+        assertEquals("datetime(3)", queryString(
+                "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+                        + " AND TABLE_NAME = 'notify_request' AND COLUMN_NAME = 'created_at'"));
+        assertEquals("datetime(3)", queryString(
+                "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+                        + " AND TABLE_NAME = 'send_record_log' AND COLUMN_NAME = 'created_at'"));
+        assertEquals("CURRENT_TIMESTAMP(3)", queryString(
+                "SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+                        + " AND TABLE_NAME = 'send_record_log' AND COLUMN_NAME = 'created_at'"));
+    }
+
+    @Test
     void testChineseInCommentsIsNotGarbled() {
         // 脚本是 UTF-8 的，镜像里的 mysql 客户端默认按 latin1 读。脚本开头不写 SET NAMES utf8mb4 的话，
         // 注释和模板里的中文都会被错误转码后存进库

@@ -6,9 +6,51 @@
 - 投递到 RocketMQ、发送、失败重试、死信、人工补偿都在后台异步进行
 - 支持邮件、短信（mock 渠道，延迟和失败率可配置）、定时提醒、渠道限流、频次去重、夜间屏蔽，每条消息的全链路状态可查
 
-技术栈：Java 17 · Spring Boot 3 · RocketMQ 5 · MySQL 8 · Redis / Redisson · Docker Compose
+技术栈：Java 17 · Spring Boot 3 · RocketMQ 5 · MySQL 8 · Redis / Redisson · Docker Compose · JUnit 5 · JMeter
 
-## 启动
+## 架构
+
+```mermaid
+flowchart LR
+    subgraph sync["同步：接口线程"]
+        API["POST /notify/send"]
+        REQ[("notify_request")]
+        OUT[("outbox_message")]
+        API --> REQ
+        API --> OUT
+    end
+
+    subgraph async["异步：后台"]
+        RELAY["转发器<br/>定时扫 outbox"]
+        MQ[["RocketMQ"]]
+        CONSUMER["消费者"]
+        REC[("send_record")]
+        EMAIL["邮件<br/>Mailpit"]
+        SMS["短信<br/>mock 渠道"]
+        DLQ[["死信队列"]]
+        DLQC["死信消费者"]
+        RELAY -->|"投递"| MQ
+        MQ -->|"消费"| CONSUMER
+        CONSUMER --> REC
+        CONSUMER --> EMAIL
+        CONSUMER --> SMS
+        MQ -.->|"重试耗尽"| DLQ
+        DLQ --> DLQC
+        DLQC -->|"标 DEAD"| REC
+    end
+
+    RETRY["POST /admin/records/{id}/retry"] -->|"重新写 outbox"| OUT
+    REMIND["定时提醒任务"] -->|"调用发送接口"| API
+    REDIS[("Redis")] --- RELAY
+    REDIS --- CONSUMER
+    TRACE["GET /notify/{requestId}/trace"] --- REQ
+    TRACE --- OUT
+    TRACE --- REC
+```
+
+接口线程只碰 MySQL，不碰 MQ 和渠道，所以 MQ 宕机、渠道变慢都不会拖慢接口。带虚线框的「同步」部分在请求线程里完成，其余全部在后台异步进行；任何一步失败，消息都还留在数据库或 MQ 里。
+
+## 快速开始
 
 ```bash
 docker compose up -d        # MySQL、Redis、RocketMQ（NameServer + Broker）、Mailpit
@@ -16,17 +58,76 @@ mvn spring-boot:run
 ```
 
 - 接口文档（Swagger）：<http://127.0.0.1:9100/swagger-ui.html>
-- 本地收件箱（Mailpit）：<http://localhost:8025>
+- 本地收件箱（Mailpit）：<http://localhost:8025>。它默认只保留最新的 500 封邮件
 - 应用端口默认是 9100。想改端口，把 `.env.example` 复制成 `.env` 再改
+- 第一次启动（或者 `docker compose down` 之后的第一次）提交的通知，可能要等几十秒才被处理，原因见「已知限制」。不是出了问题，等一下再查链路就好
 
-## 测试
+### 接口一览
 
-```bash
-mvn test                    # 单元测试 + Testcontainers（真实的 MySQL 和 Redis）
-mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker compose up -d，终端要能找到 docker 命令
-```
+| 接口 | 作用 |
+| --- | --- |
+| `POST /notify/send` | 提交通知，立即返回 `requestId` |
+| `GET /notify/{requestId}/trace` | 查一条通知的全链路：请求、outbox 消息、每个接收人的发送记录和状态变更历史 |
+| `POST /admin/records/{id}/retry` | 人工补偿一条 `DEAD` 的发送记录 |
+| `POST /admin/remind/items` | 新增一条专利年费记录（演示用的业务数据） |
+| `POST /admin/remind/scan` | 立即扫描一次到期提醒。平时每天 9 点自动扫 |
+| `GET` / `PUT /admin/rate-limit/config` | 查看、修改渠道限流，立即生效 |
+| `GET` / `PUT /admin/quiet-hours/config` | 查看、修改夜间屏蔽时段，立即生效 |
+| `GET` / `PUT /admin/mock-sms/config` | 查看、修改 mock 短信渠道的延迟和失败率，用来演示重试和死信 |
+| `GET` / `DELETE /admin/mock-sms/sent-counts` | 查看每个接收人实际收到了几条短信 / 清空计数 |
 
-## 设计取舍：Redis 不可用时，限流和频次去重是放行，不是拒绝
+## 核心设计与取舍
+
+### 1. 可靠投递：本地消息表（Outbox）
+
+先写库再发 MQ，进程在两步之间挂掉消息就丢了；先发 MQ 再写库，写库失败就发出了一条不存在的通知。
+
+做法是发送接口在**同一个本地事务**里写两张表：`notify_request`（业务请求）和 `outbox_message`（待投递的消息），提交后立即返回。转发器在后台定时把 `outbox_message` 里 `NEW` 状态的行投递到 RocketMQ，成功后改成 `SENT`；投递失败就退避后重试，消息一直留在表里。
+
+- **多实例怎么不重复投递**：多个转发器用 `SELECT … FOR UPDATE SKIP LOCKED` 各认领各的行，被认领的行锁到事务提交，不需要分布式锁。
+- **转发器的事务用读已提交**：数据库默认的可重复读下，这个范围查询还会锁住扫描范围边缘的间隙。转发器要一边发 MQ 一边持有这些锁，接口往同一张表插入新行时只能等它提交。压测时量到接口 P95 被拖到 300 毫秒以上，改成读已提交后是 56 毫秒，见 [`OutboxServiceImpl`](src/main/java/com/reliable/notify/service/outbox/OutboxServiceImpl.java) 上的注释和[压测报告](docs/load-test-report.md)。
+- **代价是「至少一次」**：MQ 发成功、还没改成 `SENT` 时进程崩溃，重启后会再发一遍。所以消费端必须幂等（下一节）。
+- **为什么不用 RocketMQ 事务消息**：事务消息省掉一张表和一次轮询，但和 RocketMQ 绑定，消息进了 Broker 就查不到也改不了。本地消息表和 MQ 无关，状态在自己的库里，可查、可补偿，也更好写测试。
+
+### 2. 消费幂等：唯一索引 + 状态机 + 栅栏令牌
+
+- **幂等键**：`send_record` 对 `(request_id, receiver, channel)` 建唯一索引。消费者先插入一条 `PENDING` 记录，插入成功说明是第一次处理；唯一键冲突说明这条消息之前投递过，查出已有的记录，由状态机决定要不要再发。
+- **状态机**：`PENDING → SENDING → SUCCESS / FAILED`。每一次状态变更都是条件更新（`UPDATE … WHERE id = ? AND status = ?`），影响行数为 0 就说明别的线程已经处理过。这是数据库层面的 CAS。
+- **栅栏令牌**：线程抢到 `SENDING` 时会拿到一个尝试号，之后改状态还要带上 `AND attempts = ?`。发送途中线程卡住太久，超时任务会把记录重置并由别的线程重发；卡住的线程醒过来后带着过时的结果来改状态，会因为号对不上被拒绝，覆盖不了新的那次发送。
+- **SENDING 卡住怎么办**：超过 2 分钟没有结果的 `SENDING` 记录由定时任务重置成 `PENDING` 并重新投递。极小概率会重复发送，这是可以接受的代价。
+- **为什么不只用 Redis 去重**：Redis 的 key 会过期，主从切换时也可能丢。唯一索引是最后一道防线。
+
+### 3. 失败重试与死信
+
+- **先分类**：渠道返回的错误分两类。超时、限流、5xx 是**可重试**的，抛异常让 RocketMQ 重新投递；地址不合法、模板变量缺失是**不可重试**的，直接标 `FAILED`，不浪费重试次数。
+- **重试**：用 RocketMQ 自带的消费重试，最多 3 次。
+- **死信**：重试耗尽后消息进入死信队列。单独的消费组把它对应的发送记录标成 `DEAD`，等人工处理。死信不会转回原 Topic，否则会循环重试。
+- **人工补偿**：`POST /admin/records/{id}/retry` 把 `DEAD` 记录重置成 `PENDING`，并重新写一条 outbox 消息，走和正常消息一样的投递链路。
+
+### 4. 定时提醒：分布式锁 + 业务键唯一索引
+
+每天 9 点扫描 `patent_fee` 表，给到了提醒节点（到期前 30、7、1 天）的年费记录生成通知请求；某一天没扫成，下次扫描会补发最近一个已经到点的节点。
+
+防重复有两道：
+
+1. **Redisson 分布式锁**保证同一时刻只有一个实例在扫描，不让多个实例重复劳动。
+2. **业务键唯一索引**是最后一道防线：请求的 `biz_key` 是 `patent-fee:{年费记录ID}:ahead-{提前天数}:{模板编码}:{到期日}`，同一个提醒节点不管任务跑多少次，`notify_request` 里都只有一行。锁可能因为 GC 停顿、网络分区而过期，数据库约束不会。
+
+模板编码必须放进 `biz_key`：同一条年费提醒的邮件和短信是两个请求，不带它两条请求会撞唯一索引，负责人只能收到其中一种。
+
+`patent_fee` 是演示用的业务表。真实项目里它属于业务系统，扫描任务也在业务系统里，只是通过发送接口提交通知。
+
+### 5. 限流与频次去重
+
+- **渠道限流**：每个渠道一个 Redisson `RRateLimiter`，所有实例共用额度。拿不到令牌**不算发送失败**，不占 RocketMQ 的重试次数：发送记录退回 `PENDING`，往 outbox 写一条延迟消息，到点重新投递。等待时间指数增长（第 n 次等 1 秒 × 2ⁿ⁻¹，封顶 30 秒）并带随机量。
+  - 为什么不抛异常让 RocketMQ 重投：重试只有 3 次、间隔几秒，渠道一直很忙的话消息会被送进死信队列。限流是「等一等再发」，不是「发失败了」。
+  - 为什么不在消费线程里等：等久了会被 Broker 认为消费卡住。
+- **频次去重**：同一个接收人、同一个模板，任意 T 分钟内最多发 N 次。用 Redis 的 ZSET 做滑动窗口：成员是发送记录 ID，分数是占名额的时间。每次占名额是一段 Lua 脚本，清窗口、计数、判断、加入原子完成。超过上限的标 `FILTERED`。
+  - 按发送记录计数：同一条通知重试、被重新投递多少次都只占一个名额，发送失败时归还。
+  - 固定窗口在交界处能发到 2N 条，滑动窗口不会。
+- **夜间屏蔽**：22:00 到 8:00 的非紧急通知推迟到 8 点发，紧急通知（模板 `urgent = 1`）照发。用的是和限流相同的 outbox 延迟投递。
+
+### 6. Redis 不可用时，限流和频次去重是放行，不是拒绝
 
 这个项目里 Redis 承担三件事：渠道限流、频次去重、定时任务的分布式锁。Redis 连不上时，三者都放行：
 
@@ -41,6 +142,116 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 1. **「不丢、不重」的保证在 MySQL，不在 Redis。** 本地消息表保证不丢，唯一索引和条件更新保证不重。Redis 只负责「少打扰用户、保护下游渠道」这一层，它出故障不应该波及前面的保证。
 2. **拒绝的后果更重。** 如果 Redis 不可用时不发：每条消息都要等 Redis 恢复。RocketMQ 的消费重试只有 3 次、间隔几秒，Redis 多宕一会儿，积压的消息就会全部耗尽重试、进入死信，只能人工补偿。
 3. **放行的代价是有界的。** 超发的部分由渠道自己的限流兜底；重复提醒由用户容忍。两种后果都是「多发了一点」，而不是「大面积发不出去」。
-4. **Redis 卡死时不能拖住消费线程。** Redisson 默认超时 3 秒、重试 3 次，Redis 卡死不响应时一次调用要等十几秒才报错，消费线程会被它堵住。这里把超时调到 500 毫秒、只重试 1 次（见 `RedissonConfig`），1 秒多就放弃并放行。
+4. **Redis 卡死时不能拖住消费线程。** Redisson 默认超时 3 秒、重试 3 次，Redis 卡死不响应时一次调用要等十几秒才报错，消费线程会被它堵住。这里把超时调到 500 毫秒、只重试 1 次（见 `RedissonConfig`），实测 3 次调用约 2 秒就放弃并放行。
 
 什么情况下应该反过来选拒绝：限流是为了保护按量付费、而且合同里有硬性上限的渠道（超发会被罚款或封号）。那时宁可延迟也不能超发，Redis 不可用应该让消息等着，而不是放行。
+
+## 全链路追踪
+
+`GET /notify/{requestId}/trace` 返回三部分：请求本身、对应的 outbox 消息、每个接收人的发送记录和它完整的状态变更历史。下面是一条被限流推迟过的短信（省略了部分字段和内容相同的条目）：
+
+```json
+{
+  "requestId": "cfce387b47264bd3be0ab881ab23ffbe",
+  "bizKey": "smoke-134400-limit-3",
+  "templateCode": "PATENT_FEE_DUE_SMS",
+  "channel": "SMS",
+  "receivers": ["13800000003"],
+  "outbox": [
+    {"id": 415, "status": "SENT", "retryCount": 0},
+    {"id": 417, "status": "SENT", "retryCount": 0}
+  ],
+  "records": [
+    {
+      "id": 387,
+      "receiver": "13800000003",
+      "status": "SUCCESS",
+      "attempts": 1,
+      "deferCount": 4,
+      "failReason": "渠道限流（每 10000 毫秒最多 1 条），没有发送",
+      "logs": [
+        {"fromStatus": "", "toStatus": "PENDING", "detail": "第一次处理这条消息，创建发送记录"},
+        {"fromStatus": "PENDING", "toStatus": "SENDING", "detail": "抢占成功，准备第 1 次调用渠道"},
+        {"fromStatus": "SENDING", "toStatus": "PENDING", "detail": "第 1 次推迟：渠道限流（每 10000 毫秒最多 1 条），没有发送，2026-12-10 13:44:04 再重新投递"},
+        {"fromStatus": "SENDING", "toStatus": "SUCCESS", "detail": "发送成功"}
+      ]
+    }
+  ]
+}
+```
+
+能直接读出这条通知的来龙去脉：被限流推迟了 4 次（所以 outbox 里有 5 条消息，每推迟一次多一条），但真正调用渠道只有 1 次，最终发送成功。`send_record_log` 只追加不修改，记录改错了也能从头查。
+
+## 测试
+
+```bash
+mvn test                    # 单元测试 + Testcontainers（真实的 MySQL 和 Redis）
+mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker compose up -d，终端要能找到 docker 命令
+```
+
+跑 `-Dcompose=true` 之前先停掉平时启动的那个应用（`mvn spring-boot:run`）。它和测试里的实例在同一个消费组，会分走一部分消息；mock 短信的延迟、失败率和发送计数都是每个实例各记各的，对账就对不上了。
+
+单元测试覆盖状态机的合法和非法转换、错误分类、模板渲染、退避和等待时间的边界（注入固定的随机源，不靠抽样）、夜间屏蔽的时间判断（用可以拨动的时钟）。集成测试用 Testcontainers 起真实的 MySQL 和 Redis。
+
+测试里的应用实例（包括测试另起的子进程）都关掉了夜间屏蔽和定时提醒。不关的话，晚上跑测试时通知会被推迟到第二天早上，用例全部超时。
+
+### 故障注入
+
+每个场景都走真实的 RocketMQ 链路，跑完都对账：发出的通知数等于 `SUCCESS + FAILED + DEAD + FILTERED` 的记录数，并且每条记录恰好被渠道发送了一次（到 Mailpit 里数邮件，或看 mock 短信的发送计数）。
+
+| 场景 | 怎么制造 | 期望结果 | 对应的测试 |
+| --- | --- | --- | --- |
+| 写库后进程崩溃 | 另起一个应用进程，打开故障注入开关 `notify.fault.halt-after-tx-commit`：事务一提交进程就直接退出；转发器关着。连续三次 | 库里留下 3 条待投递的消息。关掉故障注入开关再启动一次，全部补发出去，每个接收人只收到 1 封 | `ProcessCrashComposeTest` |
+| 投递 MQ 后、改状态前崩溃 | 打开故障注入点 `notify.fault.after-send-before-mark`，转发器在两步之间抛异常，事务回滚 | 同一条消息被反复投递，但只有一条 `SUCCESS` 的记录，只发出 1 封 | `IdempotencyComposeTest` |
+| MQ 宕机 | `docker compose stop rocketmq-broker`，期间提交 20 条，再启动 | 接口照常受理；Broker 恢复后积压的消息全部发出 | `BrokerOutageComposeTest` |
+| 渠道持续失败 | mock 短信失败率调到 100% | 重试耗尽后 `DEAD`；把失败率调回 0 并调补偿接口后 `SUCCESS`，接收人只收到 1 条 | `DeadLetterComposeTest` |
+| 永久错误 | 收件人是 `not-an-email` | 不重试，直接 `FAILED`，原因写明地址不合法，6 秒后尝试次数仍是 1 | `PermanentErrorComposeTest` |
+| 定时任务重复执行 | 另起第二个应用进程，两个进程在同一时刻各自调 `POST /admin/remind/scan` | 只生成 1 条提醒请求；没拿到锁的进程直接跳过 | `MultiInstanceRemindComposeTest` |
+
+另外两个测试直接盯着实现细节，防止被改坏：`SendRecordFencingTest` 模拟「线程卡住、被重置重发、卡住的线程又回来改状态」，验证迟到的写入被拒绝；`OutboxRelayIsolationTest` 复现「转发器锁住一批行期间插入新行被挡住」，验证读已提交下不再被挡。
+
+## 压测结果
+
+数字都来自本机 Docker 环境：一台笔记本上同时跑应用、JMeter 和所有中间件，只能说明量级和相对关系。完整的环境、方法和数据见[压测报告](docs/load-test-report.md)。
+
+发送接口不限速地压，渠道限流关掉：
+
+| 条件 | 接口 QPS | 接口延迟 P50 / P95 / P99 | 端到端延迟 P95 | 丢失 / 重复 |
+| --- | --- | --- | --- | --- |
+| 1 个并发 | 55 | 17 / 23 / 26 毫秒 | 0.22 秒 | 0 / 0 |
+| 10 个并发 | 228 | 41 / 52 / 62 毫秒 | 24.2 秒 | 0 / 0 |
+| 50 个并发 | 468 | 91 / 156 / 207 毫秒 | 38.4 秒 | 0 / 0 |
+
+- 接口每秒能受理四百多条，但后台消费、发送这一段每秒只能处理 120 多条。提交得比这快，消息就在 outbox 和 MQ 里排队，端到端延迟随之变长。
+- 按每秒 44 到 76 条提交时，消息不排队，端到端 P95 在 0.22 到 0.40 秒之间。
+- 短信渠道限流在 20 条每秒时，渠道每秒被调用的次数被压在 20，接口不受影响。
+- **下游变慢时接口不受影响。** 把短信渠道的处理耗时调到 500 毫秒，异步接口仍然是 346 QPS、P95 31 毫秒；同样条件下的同步对照接口掉到 18 QPS、P95 506 毫秒。
+
+15 个场景一共受理 62724 次请求，其中 37824 条走异步链路，丢失 0、重复 0。
+
+压测中还发现并修掉了三个问题：转发器的事务挡住接口写入、数据库连接池太小、转发器扫描间隔太大。改前改后的对照见压测报告。
+
+## 已知限制
+
+- 站内信渠道没有实现，只做了邮件和 mock 短信。
+- 短信是 mock 渠道，不接真实短信商。
+- **全新环境里的第一批通知会晚几十秒才被处理。** Broker 是新起的时候 Topic 还不存在，消费者启动时查不到它的路由，要等到下一次路由刷新（30 秒一次）和重新负载（20 秒一次）之后才开始消费。Topic 在第一条消息发出时自动创建，之后再启动应用就没有这个问题。`docker compose down` 之后 Broker 的数据会清空，下次启动又会遇到。
+- 一条通知在消费时要提交 4 次事务。本机 Docker 环境下，消费、发送这一段持续每秒能处理约 123 条（单秒峰值 160 多条）；提交得比这快就会在 outbox 和 MQ 里排队，端到端延迟随之变长。
+- 被限流推迟的消息要等退避时间到了才回来，这段时间配额是空着的。实测限 20 条每秒、积压 1400 多条时，实际每秒只发了 10.6 条，配额用了五成左右。
+- 渠道正常时，异步接口的延迟并不比同步接口低，因为它要等事务提交落盘。异步换来的是下游变慢或出故障时接口不受影响，以及不丢、可重试、可追踪。
+- 压测数字是单机本地压测，应用、JMeter 和所有中间件在同一台笔记本上，只能说明量级和各部分的相对关系。
+
+## 常见追问与对应的章节
+
+| 面试官可能问 | 看哪里 |
+| --- | --- |
+| 为什么用本地消息表？和 RocketMQ 事务消息比怎么样？ | 核心设计 1 |
+| 为什么说是「至少一次」而不是「恰好一次」？ | 核心设计 1 的「代价」、核心设计 2 |
+| 幂等键怎么设计？只用 Redis 去重行不行？ | 核心设计 2 |
+| 消息卡在 `SENDING` 怎么办？卡住的线程回来覆盖结果怎么办？ | 核心设计 2、`SendRecordFencingTest` |
+| 重试会不会把顺序打乱？消息堆积了怎么办？ | 核心设计 3、5 和已知限制 |
+| 分布式锁已经保证单实例扫描，为什么还要唯一索引？ | 核心设计 4 |
+| 拿不到令牌怎么办？被限流的消息算失败吗？ | 核心设计 5 |
+| 频次去重怎么过期？计数和添加是不是原子的？重试会不会多算？ | 核心设计 5、`ChannelRuleIntegrationTest` |
+| Redis 挂了怎么办，放行还是拒绝？ | 核心设计 6 |
+| Outbox 转发器为什么不会挡住写入？ | 核心设计 1、`OutboxRelayIsolationTest` |

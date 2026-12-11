@@ -4,6 +4,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.Map;
+
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -68,6 +70,30 @@ class MockSmsChannelHandlerTest {
     @Test
     public void testChannel() {
         assertEquals(Channel.SMS, handler.channel());
+    }
+
+    @Test
+    public void testSentCountCountsOnlySuccessfulSends() {
+        // 发送计数用来对账「没有一条记录被发送超过一次」：只数成功的，失败的不算
+        properties.setFailRate(0.0);
+        handler.send(message("13800000001"));
+        handler.send(message("13800000001"));
+        handler.send(message("13800000002"));
+
+        assertEquals(2, handler.sentCount("13800000001"));
+        assertEquals(1, handler.sentCount("13800000002"));
+        assertEquals(0, handler.sentCount("13800000003"), "没发过的手机号是 0");
+        assertEquals(Map.of("13800000001", 2, "13800000002", 1), handler.sentCounts());
+
+        // 失败的发送不计数
+        properties.setFailRate(1.0);
+        properties.setFailKind(MockSmsFailKind.RETRYABLE);
+        assertThrows(MockSmsProviderException.class, () -> handler.send(message("13800000002")));
+        assertEquals(1, handler.sentCount("13800000002"));
+
+        // 清空
+        handler.resetSentCounts();
+        assertEquals(Map.of(), handler.sentCounts());
     }
 
     private static SendMessage message(String phone) {

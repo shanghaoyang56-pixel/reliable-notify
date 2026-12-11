@@ -79,6 +79,10 @@ class OutboxRelayComposeTest extends ComposeTestBase {
         // 4. 没有故障注入时，同一条消息只投递一次：再观察 2 秒，确认没有第二份
         int duplicates = countMessages(requestId, Duration.ofSeconds(2));
         assertEquals(0, duplicates, "同一条消息被投递了 " + (duplicates + 1) + " 次");
+
+        // 5. 消费者发送成功，对账
+        awaitAllTerminal(Duration.ofSeconds(30));
+        assertReconciled();
     }
 
     /**

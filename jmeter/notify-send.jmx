@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  可靠异步通知服务 · 发送接口压测
+
+  压 POST /notify/send（异步接口）。把参数 path 设成 /notify/send-sync，可以压同步对照接口。
+  所有参数都通过 -J 传进来，例如：
+
+    jmeter -n -t notify-send.jmx -Jthreads=20 -Jduration=60 -Jtemplate=PATENT_FEE_DUE_SMS
+
+  参数说明见同目录下的 README.md。一般不直接运行这个文件，而是用 run.py，它会顺带做对账
+-->
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="可靠异步通知服务 · 发送接口压测">
+      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables">
+        <collectionProp name="Arguments.arguments"/>
+      </elementProp>
+      <boolProp name="TestPlan.functional_mode">false</boolProp>
+      <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
+    </TestPlan>
+    <hashTree>
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="提交通知">
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller">
+          <stringProp name="LoopController.loops">-1</stringProp>
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+        </elementProp>
+        <stringProp name="ThreadGroup.num_threads">${__P(threads,20)}</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">${__P(ramp,5)}</stringProp>
+        <boolProp name="ThreadGroup.scheduler">true</boolProp>
+        <stringProp name="ThreadGroup.duration">${__P(duration,60)}</stringProp>
+        <stringProp name="ThreadGroup.delay">0</stringProp>
+        <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
+      </ThreadGroup>
+      <hashTree>
+        <ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="两次请求之间的等待（控制提交速率）">
+          <stringProp name="ConstantTimer.delay">${__P(delayMs,0)}</stringProp>
+        </ConstantTimer>
+        <hashTree/>
+        <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="HTTP 请求头">
+          <collectionProp name="HeaderManager.headers">
+            <elementProp name="" elementType="Header">
+              <stringProp name="Header.name">Content-Type</stringProp>
+              <stringProp name="Header.value">application/json;charset=UTF-8</stringProp>
+            </elementProp>
+          </collectionProp>
+        </HeaderManager>
+        <hashTree/>
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="POST ${__P(path,/notify/send)}">
+          <boolProp name="HTTPSampler.postBodyRaw">true</boolProp>
+          <elementProp name="HTTPsampler.Arguments" elementType="Arguments">
+            <collectionProp name="Arguments.arguments">
+              <elementProp name="" elementType="HTTPArgument">
+                <boolProp name="HTTPArgument.always_encode">false</boolProp>
+                <stringProp name="Argument.value">${body}</stringProp>
+                <stringProp name="Argument.metadata">=</stringProp>
+              </elementProp>
+            </collectionProp>
+          </elementProp>
+          <stringProp name="HTTPSampler.domain">${__P(host,127.0.0.1)}</stringProp>
+          <stringProp name="HTTPSampler.port">${__P(port,9100)}</stringProp>
+          <stringProp name="HTTPSampler.protocol">http</stringProp>
+          <stringProp name="HTTPSampler.path">${__P(path,/notify/send)}</stringProp>
+          <stringProp name="HTTPSampler.contentEncoding">UTF-8</stringProp>
+          <stringProp name="HTTPSampler.method">POST</stringProp>
+          <stringProp name="HTTPSampler.connect_timeout">5000</stringProp>
+          <stringProp name="HTTPSampler.response_timeout">30000</stringProp>
+          <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+          <boolProp name="HTTPSampler.auto_redirects">false</boolProp>
+          <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+          <boolProp name="HTTPSampler.DO_MULTIPART_POST">false</boolProp>
+          <stringProp name="HTTPSampler.implementation">HttpClient4</stringProp>
+          <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
+          <boolProp name="HTTPSampler.connect_reset">false</boolProp>
+        </HTTPSamplerProxy>
+        <hashTree>
+          <JSR223PreProcessor guiclass="JSR223PreProcessorGui" testclass="JSR223PreProcessor" testname="生成唯一的业务键和接收人">
+            <stringProp name="cacheKey">true</stringProp>
+            <stringProp name="filename"></stringProp>
+            <stringProp name="parameters"></stringProp>
+            <stringProp name="scriptLanguage">groovy</stringProp>
+            <stringProp name="script">// 每个请求的业务键和接收人都不重复：
+// 业务键重复会被 biz_key 唯一索引拒绝，接收人重复会被频次去重拦下，这两种都会让测出来的吞吐失真。
+// 编号（runId，6 位时间加 1 个字母）保证跨运行也不重复
+def template = props.getProperty("template", "PATENT_FEE_DUE_EMAIL")
+def runId = props.getProperty("runId", "000000a")
+def runSecond = props.getProperty("runSecond", "00000")
+def thread = String.format("%02d", ctx.getThreadNum())
+def iteration = vars.getIteration()
+def isSms = template.endsWith("SMS")
+// 短信接收人是 11 位手机号：1 + 这一组启动时刻在当天是第几秒（5 位）+ 5 位序号（线程序号乘 1000 再加循环序号）。
+// 手机号必须跨运行也不重复：短信模板有频次去重，同一个号码 24 小时内最多发 3 条，
+// 号码复用的话后面几组会被当成「发得太频繁」而拦下。每组压测里单个线程的循环不要超过 999 次
+def sequence = String.format("%05d", ctx.getThreadNum() * 1000 + iteration)
+def receiver = isSms ? ("1" + runSecond + sequence)
+        : ("load-" + runId + "-" + thread + "-" + String.format("%08d", iteration) + "@example.com")
+def body = new groovy.json.JsonBuilder([
+    bizKey: "load-" + runId + "-" + thread + "-" + String.format("%08d", iteration),
+    templateCode: template,
+    receivers: [receiver],
+    params: [name: "张三", patentName: "某种电池", dueDate: "2027-01-10"]
+]).toString()
+vars.put("body", body)</stringProp>
+          </JSR223PreProcessor>
+          <hashTree/>
+          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="响应里的业务码是 0">
+            <collectionProp name="Asserion.test_strings">
+              <stringProp name="49586">"code":0</stringProp>
+            </collectionProp>
+            <stringProp name="Assertion.custom_message"></stringProp>
+            <stringProp name="Assertion.test_field">Assertion.response_data</stringProp>
+            <boolProp name="Assertion.assume_success">false</boolProp>
+            <intProp name="Assertion.test_type">16</intProp>
+          </ResponseAssertion>
+          <hashTree/>
+        </hashTree>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>

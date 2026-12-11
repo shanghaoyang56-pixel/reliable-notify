@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS notify_request (
     channel     VARCHAR(16)  NOT NULL COMMENT '渠道，提交时从模板带过来：EMAIL / SMS。消费时即使模板被删，也知道该走哪个渠道',
     receivers     JSON         NOT NULL COMMENT '接收人列表，例如 ["zhangsan@example.com"]',
     params        JSON         NOT NULL COMMENT '模板变量，例如 {"name":"张三","days":30}',
-    created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    -- 精确到毫秒：压测时「端到端延迟」= 发送成功日志的时间 − 这条请求落库的时间，精确到秒量不出来
+    created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
     updated_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_request_id (request_id),
@@ -90,7 +91,8 @@ CREATE TABLE IF NOT EXISTS send_record_log (
     from_status VARCHAR(16)   NOT NULL DEFAULT '' COMMENT '变更前状态；记录第一次插入时为空',
     to_status   VARCHAR(16)   NOT NULL COMMENT '变更后状态',
     detail      VARCHAR(1024) NOT NULL DEFAULT '' COMMENT '说明：失败原因、第几次重试、由谁触发',
-    created_at  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发生时间',
+    -- 精确到毫秒：每条记录「发送成功」那一行的时间，是计算端到端延迟的终点
+    created_at  DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '发生时间',
     PRIMARY KEY (id),
     KEY idx_record_id (record_id),
     KEY idx_request_id (request_id)

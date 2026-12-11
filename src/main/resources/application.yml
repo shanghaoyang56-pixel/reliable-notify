@@ -15,6 +15,11 @@ spring:
     url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
     username: notify
     password: notify
+    hikari:
+      # 连接池默认只有 10 个连接，接口、转发器、20 个消费线程共用。压测时消费者一干活，接口就拿不到连接：
+      # 10 个并发下接口吞吐从 283 掉到 109（条/秒），P95 从 46 毫秒涨到 444 毫秒。调到 30 之后接口不再被消费者拖慢，
+      # 数字见 docs/load-test-report.md
+      maximum-pool-size: 30
   data:
     redis:
       # compose 里的 Redis。Redisson 从这里读地址：定时任务的锁、渠道限流、频次去重都用它。
@@ -77,10 +82,14 @@ notify:
       # 失败时模拟哪种错误：RETRYABLE 系统繁忙，NON_RETRYABLE 号码异常
       fail-kind: RETRYABLE
   outbox:
-    # 转发器多久扫一次 outbox 表
-    scan-interval-ms: 500
-    # 一轮最多处理多少条
-    batch-size: 100
+    # 转发器开关。关掉之后这个实例不投递 outbox 里的消息（只扫不发的「把间隔调大」做不到这一点：
+    # 定时任务在启动时会先跑一次）。测试「写库之后、投递之前进程崩溃」时，由测试程序另起的子进程把它关掉
+    enabled: true
+    # 转发器多久扫一次 outbox 表。消息从落库到被投递，平均要等「半个扫描间隔」，这是端到端延迟的主要来源：
+    # 压测时每秒提交 80 条，间隔 500 毫秒时端到端 P95 是 1112 毫秒，调成 100 毫秒后是 293 毫秒，接口不受影响
+    scan-interval-ms: 100
+    # 一轮最多处理多少条。每轮多出来的那部分花在逐条发 MQ 上，批量越大吞吐越高
+    batch-size: 500
     # 投递失败后的退避时间：base、base*2、base*4 ... 封顶 max（单位：秒）
     backoff-base-seconds: 1
     backoff-max-seconds: 30
@@ -116,12 +125,19 @@ notify:
     enabled: true
     start: "22:00"
     end: "08:00"
+  # 同步对照接口 POST /notify/send-sync 的开关。打开后可以在请求线程里直接调渠道，不写库、不进队列，
+  # 只用来在压测时和异步接口比接口延迟。平时保持 false
+  compare:
+    sync-endpoint-enabled: false
   # 故障注入开关：只用于测试，平时保持 false
   fault:
     # 写完两张表、事务提交前抛异常
     before-tx-commit: false
     # MQ 已发送成功、outbox 还没改成 SENT 时抛异常（模拟进程在两步之间崩溃）
     after-send-before-mark: false
+    # 写完两张表、事务提交之后让进程直接退出（相当于 kill -9）。配合关掉转发器，
+    # 用来测「写库之后、投递之前进程崩溃」。只在测试里由测试程序另起的子进程打开，不要在正常运行的实例上打开
+    halt-after-tx-commit: false
 
 springdoc:
   swagger-ui:

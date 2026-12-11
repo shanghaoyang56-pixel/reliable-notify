@@ -1,25 +1,21 @@
 package com.reliable.notify.service.remind;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.dal.dataobject.NotifyRequestDO;
 import com.reliable.notify.dal.dataobject.PatentFeeDO;
-import com.reliable.notify.dal.mysql.NotifyRequestMapper;
 import com.reliable.notify.dal.mysql.PatentFeeMapper;
 import com.reliable.notify.service.outbox.ComposeTestBase;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
 import java.time.LocalDate;
@@ -43,13 +39,8 @@ class RemindComposeTest extends ComposeTestBase {
      */
     private static final String EMAIL_TEMPLATE = "PATENT_FEE_DUE_EMAIL";
 
-    @Value("${MAILPIT_HTTP_PORT:8025}")
-    private int mailpitPort;
-
     @Resource
     private PatentFeeMapper patentFeeMapper;
-    @Resource
-    private NotifyRequestMapper notifyRequestMapper;
 
     /**
      * 这个用例插入的年费记录，用例结束时删掉
@@ -66,7 +57,7 @@ class RemindComposeTest extends ComposeTestBase {
     @Test
     void testRemindScanDeliversEmail() throws Exception {
         // 1. 新增一条 7 天后到期的年费记录。只留邮箱：留了手机号的话，短信那一条还会受频次去重和限流的影响
-        String receiver = "remind-" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
+        String receiver = uniqueReceiver("remind");
         LocalDate dueDate = LocalDate.now().plusDays(7);
         Map<String, Object> item = new HashMap<>();
         item.put("patentNo", "ZL-COMPOSE-" + UUID.randomUUID().toString().substring(0, 8));
@@ -107,23 +98,14 @@ class RemindComposeTest extends ComposeTestBase {
         assertTrue(again.duplicated() >= 1, "第二次扫描应该把这条提醒算作重复");
         assertEquals(1L, notifyRequestMapper.selectCount(
                 Wrappers.lambdaQuery(NotifyRequestDO.class).eq(NotifyRequestDO::getBizKey, bizKey)).longValue());
+
+        // 6. 对账
+        assertReconciled();
     }
 
     private ResponseEntity<CommonResult<RemindScanResult>> scan() {
         return restTemplate.exchange("/admin/remind/scan", HttpMethod.POST, new HttpEntity<>(null),
                 new ParameterizedTypeReference<CommonResult<RemindScanResult>>() {
                 });
-    }
-
-    /**
-     * 到 Mailpit 里数发给这个收件人的邮件有几封
-     */
-    private int mailpitCountTo(String receiver) {
-        JsonNode root = RestClient.create("http://localhost:" + mailpitPort).get()
-                .uri(uriBuilder -> uriBuilder.path("/api/v1/search")
-                        .queryParam("query", "to:" + receiver).build())
-                .retrieve()
-                .body(JsonNode.class);
-        return root.path("messages_count").asInt();
     }
 }

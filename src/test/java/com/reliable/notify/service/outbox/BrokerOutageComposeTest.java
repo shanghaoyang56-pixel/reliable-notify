@@ -43,5 +43,9 @@ class BrokerOutageComposeTest extends ComposeTestBase {
 
         // 4. 转发器自动把积压的 20 条补发出去，不需要人工干预
         awaitAllSent(Duration.ofSeconds(120));
+        awaitAllTerminal(Duration.ofSeconds(120));
+
+        // 5. 对账：20 条一条没丢，都发送成功，每个接收人只收到 1 封
+        assertReconciled();
     }
 }

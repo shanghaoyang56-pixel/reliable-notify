@@ -8,12 +8,14 @@ import com.reliable.notify.dal.dataobject.NotifyRequestDO;
 import com.reliable.notify.dal.dataobject.OutboxMessageDO;
 import com.reliable.notify.dal.mysql.NotifyRequestMapper;
 import com.reliable.notify.dal.mysql.OutboxMessageMapper;
+import com.reliable.notify.service.notify.SyncSendService;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -23,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -49,6 +52,8 @@ class NotifySendApiTest extends IntegrationTestBase {
     private OutboxMessageMapper outboxMessageMapper;
     @Resource
     private ObjectMapper objectMapper;
+    @Resource
+    private ApplicationContext applicationContext;
 
     @AfterEach
     void cleanTables() {
@@ -126,6 +131,13 @@ class NotifySendApiTest extends IntegrationTestBase {
                 .andExpect(jsonPath("$.msg").value("bizKey 不能为空"));
 
         assertEquals(0L, notifyRequestMapper.selectCount(null).longValue());
+    }
+
+    @Test
+    void testSyncCompareEndpointIsOffByDefault() {
+        // 同步对照接口默认不加载：没有 notify.compare.sync-endpoint-enabled=true 时，这个控制器根本不是 Bean
+        assertNull(applicationContext.getBeanProvider(NotifySyncSendController.class).getIfAvailable());
+        assertNull(applicationContext.getBeanProvider(SyncSendService.class).getIfAvailable());
     }
 
     private ResultActions postSend(String json) throws Exception {

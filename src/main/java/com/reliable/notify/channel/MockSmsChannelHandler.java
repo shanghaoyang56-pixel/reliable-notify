@@ -4,7 +4,11 @@ import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.util.Map;
 import java.util.Random;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
@@ -24,6 +28,12 @@ public class MockSmsChannelHandler implements ChannelHandler {
     private MockSmsProperties properties;
 
     private final Random random = new Random();
+
+    /**
+     * 每个接收人实际发送成功的次数。只在内存里，重启就没了。
+     * 测试和压测用它来对账「没有一条记录被发送超过一次」，查询方式见 AdminMockSmsController
+     */
+    private final Map<String, AtomicInteger> sentCountByReceiver = new ConcurrentHashMap<>();
 
     @Override
     public Channel channel() {
@@ -53,6 +63,32 @@ public class MockSmsChannelHandler implements ChannelHandler {
         if (random.nextDouble() < properties.getFailRate()) {
             throw new MockSmsProviderException(properties.getFailKind(), phone);
         }
+        // 4. 发送成功，记一笔
+        sentCountByReceiver.computeIfAbsent(phone, key -> new AtomicInteger()).incrementAndGet();
         log.info("[send][短信已发送，recordId: {}，手机号: {}]", message.recordId(), phone);
+    }
+
+    /**
+     * @return 这个接收人实际收到几条短信
+     */
+    public int sentCount(String receiver) {
+        AtomicInteger count = sentCountByReceiver.get(receiver);
+        return count != null ? count.get() : 0;
+    }
+
+    /**
+     * @return 每个接收人各收到了几条，按手机号排序
+     */
+    public Map<String, Integer> sentCounts() {
+        Map<String, Integer> snapshot = new TreeMap<>();
+        sentCountByReceiver.forEach((receiver, count) -> snapshot.put(receiver, count.get()));
+        return snapshot;
+    }
+
+    /**
+     * 清空计数。压测和测试每组开始之前调用
+     */
+    public void resetSentCounts() {
+        sentCountByReceiver.clear();
     }
 }
