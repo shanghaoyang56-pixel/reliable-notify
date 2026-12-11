@@ -73,6 +73,20 @@ class SchemaScriptTest extends IntegrationTestBase {
     }
 
     @Test
+    void testCleanupIndexesAreInTheInitScript() {
+        // 清理任务找过期数据靠这两个索引，缺了的话每一批都要扫一大段数据。和清理任务一起加的索引，后来只 ALTER 了本地库、
+        // 忘了写进脚本的话，这里会第一个失败
+        assertEquals("status,next_retry_at", queryString(
+                "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS"
+                        + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_message'"
+                        + " AND INDEX_NAME = 'idx_status_next_retry'"));
+        assertEquals("created_at", queryString(
+                "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS"
+                        + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'send_record_log'"
+                        + " AND INDEX_NAME = 'idx_created_at'"));
+    }
+
+    @Test
     void testChineseInCommentsIsNotGarbled() {
         // 脚本是 UTF-8 的，镜像里的 mysql 客户端默认按 latin1 读。脚本开头不写 SET NAMES utf8mb4 的话，
         // 注释和模板里的中文都会被错误转码后存进库

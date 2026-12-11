@@ -119,6 +119,19 @@ notify:
     templates: PATENT_FEE_DUE_EMAIL, PATENT_FEE_DUE_SMS
     # 一轮最多处理多少条
     batch-size: 100
+  # 过期数据的清理：定时删掉保留期之外的 outbox 消息和状态变更日志，见 RetentionCleanupJob
+  cleanup:
+    # 每天几点跑一次。挑业务最少的时间段
+    cron: "0 30 3 * * *"
+    # 保留多少天。这么多天之前已经投递的 outbox 消息、这么多天之前的状态变更日志会被删掉。
+    # send_record 不删：查链路时主体还在，只是很老的记录查不到逐次的状态变更了
+    retention-days: 30
+    # 每批删多少条。一批一个短事务，不用一条 DELETE 删完，避免大事务和长时间的锁
+    batch-size: 1000
+    # 批与批之间停顿多少毫秒，给正常的读写留出空隙。0 表示不停顿
+    batch-interval-ms: 200
+    # 一轮最多删多少批（每张表各算一次），删不完的留到下一轮
+    max-batches-per-run: 1000
   # 夜间屏蔽：这段时间里的非紧急通知推迟到结束时间再发，紧急通知（模板的 urgent = 1）不受影响
   quiet-hours:
     # 运行时可以用 PUT /admin/quiet-hours/config 改，不用重启

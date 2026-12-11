@@ -6,6 +6,7 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 public interface OutboxMessageMapper extends BaseMapper<OutboxMessageDO> {
@@ -47,4 +48,22 @@ public interface OutboxMessageMapper extends BaseMapper<OutboxMessageDO> {
             WHERE id = #{id}
             """)
     int markRetry(@Param("id") Long id, @Param("backoffSeconds") int backoffSeconds);
+
+    /**
+     * 找出一批已经过期的、投递成功的 outbox 消息的 id，给清理任务用。最多返回 limit 条
+     *
+     * 过期 = 投递成功的时间（updated_at）早于 cutoff。前两个条件是为了走 idx_status_next_retry 这个索引、
+     * 把扫描范围缩到最小：next_retry_at 不会晚于投递成功的时间，所以投递成功早于 cutoff 的消息，
+     * 它的 next_retry_at 一定也早于 cutoff。再带上 updated_at 是为了不误删：很早就写入、但最近才投递成功的消息还没过期
+     *
+     * 不带 ORDER BY：顺着索引读到的本来就是最早的那些，够一批就停下。带上 ORDER BY id 的话，
+     * 积压了几百万行过期数据时要先把它们全部看一遍，才能排出最前面的 limit 条
+     */
+    @Select("""
+            SELECT id
+            FROM outbox_message
+            WHERE status = 'SENT' AND next_retry_at < #{cutoff} AND updated_at < #{cutoff}
+            LIMIT #{limit}
+            """)
+    List<Long> selectExpiredSentIds(@Param("cutoff") LocalDateTime cutoff, @Param("limit") int limit);
 }

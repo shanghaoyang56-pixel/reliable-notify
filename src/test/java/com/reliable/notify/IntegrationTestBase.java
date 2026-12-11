@@ -65,6 +65,8 @@ public abstract class IntegrationTestBase {
         // 提醒任务不在测试里定时触发（cron 配成 "-" 就是关闭）：用例里直接调用扫描方法，
         // 免得测试恰好跑在 9 点，被一次意外的扫描干扰了对表里数据的断言
         registry.add("notify.remind.cron", () -> "-");
+        // 过期数据清理也不在测试里定时触发，理由同上：用例里直接调用清理方法
+        registry.add("notify.cleanup.cron", () -> "-");
         // 夜间屏蔽在测试里默认关掉，否则晚上跑测试时所有通知都会被推迟到第二天早上。
         // 需要验证夜间屏蔽的用例在自己的 @SpringBootTest 里把它打开
         registry.add("notify.quiet-hours.enabled", () -> "false");

@@ -124,6 +124,8 @@ public abstract class ComposeTestBase {
     static void testFriendlyProperties(DynamicPropertyRegistry registry) {
         // 提醒任务不在测试里定时触发（cron 配成 "-" 就是关闭）：免得测试恰好跑在 9 点，被一次意外的扫描干扰
         registry.add("notify.remind.cron", () -> "-");
+        // 过期数据清理同理
+        registry.add("notify.cleanup.cron", () -> "-");
         // 夜间屏蔽关掉：否则晚上跑测试时，所有通知都会被推迟到第二天早上，用例全部超时
         registry.add("notify.quiet-hours.enabled", () -> "false");
     }
@@ -413,9 +415,9 @@ public abstract class ComposeTestBase {
      * 用和测试相同的类路径另起一个应用进程。它和测试里的实例连同一套 MySQL、Redis、RocketMQ，
      * 端口是临时挑的一个空闲端口。
      *
-     * 子进程读不到测试类用 @DynamicPropertySource 设的配置，所以下面两项要在这里单独传，和测试里的实例保持一致：
+     * 子进程读不到测试类用 @DynamicPropertySource 设的配置，所以下面几项要在这里单独传，和测试里的实例保持一致：
      * 夜间屏蔽关掉（否则晚上跑测试，子进程会把通知推迟到第二天早上）；
-     * 定时提醒关掉（测试里触发的扫描不该被定时的那次搅进来）
+     * 定时提醒和过期数据清理关掉（测试里触发的扫描不该被定时的那次搅进来）
      *
      * @param overrides 要覆盖的配置，key 不带前面的「--」
      */
@@ -437,6 +439,7 @@ public abstract class ComposeTestBase {
         Map<String, String> properties = new HashMap<>();
         properties.put("notify.quiet-hours.enabled", "false");
         properties.put("notify.remind.cron", "-");
+        properties.put("notify.cleanup.cron", "-");
         // 调用方传了同名的配置时，以调用方的为准
         properties.putAll(overrides);
         properties.forEach((key, value) -> command.add("--" + key + "=" + value));

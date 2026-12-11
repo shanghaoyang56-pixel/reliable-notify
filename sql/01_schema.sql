@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS send_record_log (
     created_at  DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '发生时间',
     PRIMARY KEY (id),
     KEY idx_record_id (record_id),
-    KEY idx_request_id (request_id)
+    KEY idx_request_id (request_id),
+    -- 清理任务按「发生时间」找过期的日志，走这个索引。没有它的话，每一批都要从头扫一遍主键才能找到够一批的过期数据
+    KEY idx_created_at (created_at)
 ) ENGINE = InnoDB COMMENT = '发送记录的状态变更日志，只追加不修改';
 
 -- 专利年费记录：演示用的业务数据。
