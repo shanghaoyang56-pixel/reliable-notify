@@ -1,5 +1,7 @@
 # 可靠异步通知服务
 
+[![CI](https://github.com/shanghaoyang56-pixel/reliable-notify/actions/workflows/ci.yml/badge.svg)](https://github.com/shanghaoyang56-pixel/reliable-notify/actions/workflows/ci.yml)
+
 业务方提交一条通知后，系统保证它**不丢、不重、失败可重试、可追踪**。
 
 - 接口只做一件事：在一个本地事务里写业务请求和待投递消息（本地消息表，也就是 Outbox），然后立即返回
@@ -192,6 +194,8 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 跑 `-Dcompose=true` 之前先停掉平时启动的那个应用（`mvn spring-boot:run`）。它和测试里的实例在同一个消费组，会分走一部分消息；mock 短信的延迟、失败率和发送计数都是每个实例各记各的，对账就对不上了。
 
 单元测试覆盖状态机的合法和非法转换、错误分类、模板渲染、退避和等待时间的边界（注入固定的随机源，不靠抽样）、夜间屏蔽的时间判断（用可以拨动的时钟）。集成测试用 Testcontainers 起真实的 MySQL 和 Redis。
+
+每次 push 和 pull request，GitHub Actions 都会在一台干净的 Linux 机器上用 JDK 17 跑一遍 `mvn test`，配置见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。依赖本机 compose 环境的链路测试在 CI 里不跑。
 
 测试里的应用实例（包括测试另起的子进程）都关掉了夜间屏蔽和定时提醒。不关的话，晚上跑测试时通知会被推迟到第二天早上，用例全部超时。
 

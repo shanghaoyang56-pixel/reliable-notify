@@ -1,0 +1,30 @@
+# 持续集成：每次 push 和 pull request 都跑一遍测试
+#
+# 只跑 mvn test，也就是单元测试和 Testcontainers 的集成测试。GitHub 的运行环境自带 Docker，
+# 所以 Testcontainers 那部分照常运行。依赖本机 docker compose 环境的链路测试（mvn test -Dcompose=true）
+# 在这里不跑，不带 -Dcompose=true 时它们会自动跳过
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: 单元测试和集成测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      # cache: maven 会把 ~/.m2/repository 按 pom.xml 的内容缓存起来，下次运行不用重新下载依赖
+      - name: 安装 JDK 17，并缓存 Maven 依赖
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: 运行测试
+        run: mvn -B test
