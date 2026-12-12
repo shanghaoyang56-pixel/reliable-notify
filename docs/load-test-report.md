@@ -234,3 +234,20 @@ python jmeter/run.py --name D6 --template PATENT_FEE_DUE_SMS --threads 50 --dura
 - 下游渠道的处理耗时升到 500 毫秒时，接口的吞吐和延迟不变；同样条件下同步发送的版本掉到每秒 18 条。
 - 15 个压测场景、3.7 万多条异步通知，丢失 0、重复 0。
 - 用 MySQL 的锁等待信息定位到转发器的事务阻塞接口写入，改成读已提交之后接口 P95 从 305 毫秒降到 56 毫秒。
+
+## 限流重投小批量对照
+
+2026-12-12 在独立的本机 Docker Compose 环境中运行 RateLimitComposeTest。使用真实 MySQL、Redis、RocketMQ、Nacos 和模拟短信渠道。每轮连续提交 30 个不同接收人的请求，渠道限额为每秒 5 条。计时从开始生成和提交请求到轮询确认全部成功，含 HTTP 提交和查询开销，不含服务启动时间。
+
+| Sender 环境变量 | 总耗时 | 有限流推迟记录 | 最终成功 | 每条发送尝试 |
+| --- | ---: | ---: | ---: | ---: |
+| NOTIFY_PACED_RETRY=false | 13.772 s | 20 | 30 | 1 |
+| NOTIFY_PACED_RETRY=true | 8.071 s | 20 | 30 | 1 |
+
+两轮均通过对账。本次新策略缩短 5.701 秒（41.4%）。每种策略仅运行一次，旧策略先跑，有随机退避、环境预热与轮询误差。该结果只说明小批量场景，不代表持续吞吐或 1400 条积压实测。
+
+复现时使用独立测试环境，测试会向 Nacos 写入默认配置。在 PowerShell 中分别设置 `$env:NOTIFY_PACED_RETRY='false'` 和 `$env:NOTIFY_PACED_RETRY='true'`，各执行一次以下命令。
+
+```powershell
+mvn -B test '-Dcompose=true' '-Dtest=RateLimitComposeTest' '-Dsurefire.failIfNoSpecifiedTests=false'
+```

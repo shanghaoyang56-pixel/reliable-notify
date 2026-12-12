@@ -126,3 +126,13 @@ springdoc:
 logging:
   level:
     com.reliable.notify.sender.dal.mysql: debug
+
+# 独立管理端口，默认仅本机可抓取。多实例运行时为每个实例指定不同端口。
+management:
+  server:
+    address: 127.0.0.1
+    port: ${SENDER_METRICS_PORT:0}
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus

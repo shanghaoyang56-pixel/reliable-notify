@@ -49,6 +49,16 @@
             <artifactId>spring-cloud-starter-loadbalancer</artifactId>
         </dependency>
 
+        <!--
+          熔断：定时任务调接入服务（提交通知）时，接入服务卡住或者挂了要快速失败，不能让定时线程一直等超时。
+          见 NotifyApiGateway 上的 @SentinelResource 和 NotifyApiCircuitBreakerRules。
+          版本由父 POM 里的 spring-cloud-alibaba-dependencies 管理
+        -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-sentinel</artifactId>
+        </dependency>
+
         <!-- Redis：提醒扫描和过期数据清理的分布式锁。版本为什么锁 3.52.0 见父 POM 里 redisson.version 的注释 -->
         <dependency>
             <groupId>org.redisson</groupId>

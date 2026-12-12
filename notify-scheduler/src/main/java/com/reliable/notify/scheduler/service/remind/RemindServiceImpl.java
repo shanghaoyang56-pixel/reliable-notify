@@ -9,6 +9,8 @@ import com.reliable.notify.common.rpc.TemplateInfo;
 import com.reliable.notify.scheduler.dal.dataobject.PatentFeeDO;
 import com.reliable.notify.scheduler.dal.mysql.PatentFeeMapper;
 import com.reliable.notify.scheduler.service.internal.NotifyApiGateway;
+import com.reliable.notify.scheduler.service.internal.UpstreamCircuitOpenException;
+import com.reliable.notify.scheduler.service.internal.UpstreamUnavailableException;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -39,6 +41,9 @@ import com.reliable.notify.common.vo.RemindScanResult;
  * 和业务方手工提交走的是同一个入口，「写 notify_request + 写 outbox」这个本地事务在接入服务里完成。
  * 所以这里没有跨服务的事务：一条提醒提交成功就是两步都成了，没提交成功就是两步都没发生，
  * 留到下一轮扫描再补（见下面找提醒节点的逻辑），不需要分布式事务
+ *
+ * 调用接入服务有超时，也有熔断（见 NotifyApiGateway）：接入服务卡住或者挂了，最坏情况是等满几次超时，
+ * 然后这一轮提前结束（结果里 circuitOpen = true），定时线程不会一直被占着。没提交成功的提醒留到下一轮
  */
 @Slf4j
 @Service
@@ -73,10 +78,14 @@ public class RemindServiceImpl implements RemindService {
         LockOutcome lockOutcome = tryLock(lock);
         if (lockOutcome == LockOutcome.HELD_BY_OTHER) {
             log.info("[scan][别的实例正在扫描，本轮跳过]");
-            return new RemindScanResult(today, false, true, 0, 0, 0, 0);
+            return new RemindScanResult(today, false, true, 0, 0, 0, 0, false);
         }
         try {
             return doScan(today, lockOutcome == LockOutcome.ACQUIRED);
+        } catch (UpstreamUnavailableException | UpstreamCircuitOpenException ex) {
+            // 取模板这一步就没过，这一轮什么都没做。回答 503（依赖的服务暂时不可用）而不是 500：问题不在定时服务自己身上
+            log.warn("[scan][接入服务不可用，这一轮提醒扫描没有做，留到下一轮。原因: {}]", ex.getMessage());
+            throw new ServiceException(ErrorCode.UPSTREAM_UNAVAILABLE, ex.getMessage() + "。这一轮提醒扫描没有做，留到下一轮");
         } finally {
             if (lockOutcome == LockOutcome.ACQUIRED) {
                 unlock(lock);
@@ -97,6 +106,7 @@ public class RemindServiceImpl implements RemindService {
         int created = 0;
         int duplicated = 0;
         int failed = 0;
+        boolean circuitOpen = false;
 
         // 2. 扫描范围：今天 到 「今天 + 最远的那个提醒节点」。再往后的还不到提醒的时候
         List<Integer> aheadDays = properties.sortedAheadDays();
@@ -105,6 +115,7 @@ public class RemindServiceImpl implements RemindService {
 
         // 3. 按主键游标分批扫描
         long lastId = 0;
+        scan:
         while (true) {
             List<PatentFeeDO> batch = patentFeeMapper.selectUnpaidDueBetween(
                     today, windowEnd, lastId, properties.getBatchSize());
@@ -135,6 +146,11 @@ public class RemindServiceImpl implements RemindService {
                         // 6. 走的是和 POST /notify/send 完全相同的接口：接入服务在同一个本地事务里写 notify_request 和 outbox
                         notifyApi.send(reqVO);
                         created++;
+                    } catch (UpstreamCircuitOpenException ex) {
+                        // 熔断器打开了：刚才连续几次调用接入服务都失败，后面的发出去也只是干等超时。这一轮到这里为止，
+                        // 定时线程赶紧腾出来。没提交成功的留到下一轮（见类上的说明），所以不算发送失败
+                        circuitOpen = true;
+                        break scan;
                     } catch (ServiceException ex) {
                         if (ex.getCode() == ErrorCode.BIZ_KEY_DUPLICATE.getCode()) {
                             // 这个节点已经提醒过了：任务跑过一次，或者另一个实例抢先生成。接入服务那边的唯一索引兜住了，属于正常情况
@@ -146,7 +162,8 @@ public class RemindServiceImpl implements RemindService {
                         }
                     } catch (RuntimeException ex) {
                         // 接入服务连不上、超时，或者没有给出正常的回答。这一条这一轮没有提交成功：
-                        // 库里不会有它的 notify_request，下一轮扫描到这条年费记录时还会再生成，不会漏
+                        // 库里不会有它的 notify_request，下一轮扫描到这条年费记录时还会再生成，不会漏。
+                        // 连续失败到一定次数，下一次调用会在上面那个 catch 里被熔断器挡住，这一轮就此结束
                         failed++;
                         log.error("[doScan][调用接入服务失败，这条提醒留到下一轮再生成。patentFeeId: {}，模板: {}。原因: {}]",
                                 fee.getId(), template.code(), ex.toString());
@@ -154,9 +171,15 @@ public class RemindServiceImpl implements RemindService {
                 }
             }
         }
-        log.info("[doScan][提醒扫描完成。日期: {}，扫描 {} 条，新生成 {} 条，已提醒过 {} 条，失败 {} 条]",
-                today, scanned, created, duplicated, failed);
-        return new RemindScanResult(today, lockAcquired, false, scanned, created, duplicated, failed);
+        if (circuitOpen) {
+            log.warn("[doScan][接入服务的熔断器打开了，这一轮提前结束。日期: {}，已扫描 {} 条，新生成 {} 条，已提醒过 {} 条，失败 {} 条。"
+                            + "后面的年费记录这一轮没有处理，留到下一轮]",
+                    today, scanned, created, duplicated, failed);
+        } else {
+            log.info("[doScan][提醒扫描完成。日期: {}，扫描 {} 条，新生成 {} 条，已提醒过 {} 条，失败 {} 条]",
+                    today, scanned, created, duplicated, failed);
+        }
+        return new RemindScanResult(today, lockAcquired, false, scanned, created, duplicated, failed, circuitOpen);
     }
 
     /**

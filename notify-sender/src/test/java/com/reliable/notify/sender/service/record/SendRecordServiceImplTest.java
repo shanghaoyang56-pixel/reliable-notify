@@ -407,7 +407,7 @@ class SendRecordServiceImplTest {
         when(rateLimiter.tryAcquire(Channel.EMAIL)).thenReturn(false);
         when(rateLimiter.describeRule(Channel.EMAIL)).thenReturn("每 1000 毫秒最多 20 条");
         // 这条记录之前没被推迟过，所以这是第 1 次
-        when(rateLimiter.nextDeferDelayMs(1)).thenReturn(1500L);
+        when(rateLimiter.nextDeferDelayMs(Channel.EMAIL, 1)).thenReturn(1500L);
 
         // 不抛异常 = 确认消费。被限流不是发送失败，不占 RocketMQ 的重试次数
         assertDoesNotThrow(() -> sendRecordService.consume(payload()));
@@ -437,8 +437,8 @@ class SendRecordServiceImplTest {
 
         sendRecordService.consume(payload());
 
-        // 等待时间按「第 3 次被推迟」算：越是反复被推迟，等得越久
-        verify(rateLimiter).nextDeferDelayMs(3);
+        // 等待时间按「第 3 次被推迟」算：默认按渠道配额排队，关闭排队时按次数退避
+        verify(rateLimiter).nextDeferDelayMs(Channel.EMAIL, 3);
         verify(transitionService).deferForRateLimit(any(), any(), anyInt(), anyString(), anyLong());
     }
 
@@ -477,6 +477,35 @@ class SendRecordServiceImplTest {
     // ====================================
     // 死信
     // ====================================
+
+    @Test
+    void deadLetterCreatesOnlyMissingRecipientsOnce() {
+        givenRequest(List.of(RECEIVER, "other@example.com", "other@example.com"), Map.of());
+        givenTemplate("title", "content");
+        when(sendRecordMapper.selectList(any())).thenReturn(List.of(record(1L, SUCCESS)));
+        sendRecordService.markDead(payload());
+        verify(transitionService).createMissingDeadRecord(REQUEST_ID, "EMAIL", "other@example.com");
+        verify(transitionService, never()).createMissingDeadRecord(REQUEST_ID, "EMAIL", RECEIVER);
+        verify(transitionService, never()).markDead(any());
+        verifyNoInteractions(notifyApi);
+        assertNeverSent();
+    }
+
+    @Test
+    void legacyDeadLetterWithoutRecordsFetchesRecipients() {
+        givenRequest(List.of(RECEIVER), Map.of());
+        givenTemplate("title", "content");
+        when(notifyApi.payloadOf(REQUEST_ID)).thenReturn(payload());
+        sendRecordService.markDead(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        verify(transitionService).createMissingDeadRecord(REQUEST_ID, "EMAIL", RECEIVER);
+    }
+
+    @Test
+    void targetedDeadLetterCannotChangeAnotherRequest() {
+        when(sendRecordMapper.selectById(RECORD_ID)).thenReturn(record(RECORD_ID, PENDING));
+        sendRecordService.markDead(new OutboxPayload("other", BIZ_KEY, RECORD_ID));
+        verifyNoInteractions(transitionService, notifyApi);
+    }
 
     @Test
     public void testMarkDeadOnlyTouchesRecordsNotYetFinal() {

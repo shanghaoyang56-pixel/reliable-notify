@@ -7,6 +7,8 @@ import com.reliable.notify.common.vo.PatentFeeCreateReqVO;
 import com.reliable.notify.scheduler.dal.dataobject.PatentFeeDO;
 import com.reliable.notify.scheduler.dal.mysql.PatentFeeMapper;
 import com.reliable.notify.scheduler.service.internal.NotifyApiGateway;
+import com.reliable.notify.scheduler.service.internal.UpstreamCircuitOpenException;
+import com.reliable.notify.scheduler.service.internal.UpstreamUnavailableException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -255,7 +258,8 @@ class RemindServiceImplTest {
         when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(fee(1L, 7), fee(2L, 7)), List.of());
         lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
-        when(notifyApi.send(any())).thenThrow(new ResourceAccessException("I/O error: Connection refused"));
+        when(notifyApi.send(any()))
+                .thenThrow(new UpstreamUnavailableException("提交通知", new ResourceAccessException("I/O error: Connection refused")));
 
         RemindScanResult result = remindService.scan();
 
@@ -263,18 +267,64 @@ class RemindServiceImplTest {
         assertEquals(2, result.failed(), "两条都没提交成功，都算失败");
         assertEquals(0, result.created());
         assertEquals(0, result.duplicated(), "没提交成功不能算成「重复」");
+        assertFalse(result.circuitOpen(), "只是调用失败，熔断器还没打开，扫描照常走完");
         verify(lock).unlock();
     }
 
     @Test
     public void testTemplatesCannotBeFetched() throws Exception {
-        // 一开始就取不到模板（接入服务不可用）：这一轮扫描做不成，异常往上抛给定时任务去记日志，锁要释放
-        when(notifyApi.templates(anyList())).thenThrow(new ResourceAccessException("I/O error: Connection refused"));
+        // 一开始就取不到模板（接入服务不可用）：这一轮扫描做不成，异常往上抛，锁要释放。
+        // 抛出去的是 503（依赖的服务暂时不可用），不是原来的网络异常：调接口的人看得出问题不在定时服务自己
+        when(notifyApi.templates(anyList()))
+                .thenThrow(new UpstreamUnavailableException("取模板", new ResourceAccessException("I/O error: Connection refused")));
 
-        assertThrows(ResourceAccessException.class, () -> remindService.scan());
+        ServiceException ex = assertThrows(ServiceException.class, () -> remindService.scan());
+
+        assertEquals(ErrorCode.UPSTREAM_UNAVAILABLE.getCode(), ex.getCode());
+        assertTrue(ex.getMessage().contains("这一轮提醒扫描没有做"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("Connection refused"), "带上原始原因，方便排查：" + ex.getMessage());
 
         // 连年费记录都没开始扫，一条提醒也没提交
         verifyNoInteractions(patentFeeMapper);
+        verify(lock).unlock();
+    }
+
+    @Test
+    public void testTemplatesBlockedByTheCircuitBreaker() throws Exception {
+        // 取模板这一步就被熔断器挡住（刚才连续几次调用接入服务都失败）：这一轮不做，同样是 503，原因写明是熔断器打开
+        when(notifyApi.templates(anyList()))
+                .thenThrow(new UpstreamCircuitOpenException(NotifyApiGateway.TEMPLATES_RESOURCE, "取模板", null));
+
+        ServiceException ex = assertThrows(ServiceException.class, () -> remindService.scan());
+
+        assertEquals(ErrorCode.UPSTREAM_UNAVAILABLE.getCode(), ex.getCode());
+        assertTrue(ex.getMessage().contains("熔断器已打开"), ex.getMessage());
+        verifyNoInteractions(patentFeeMapper);
+        verify(lock).unlock();
+    }
+
+    @Test
+    public void testScanStopsEarlyOnceTheCircuitBreakerOpens() throws Exception {
+        // 三条年费记录：第一条提交成功，第二条调用失败，到第三条时熔断器已经打开。
+        // 熔断之后的调用发出去也只是干等超时，所以这一轮到这里为止，后面不再处理
+        when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
+                .thenReturn(List.of(fee(1L, 7), fee(2L, 7), fee(3L, 7)), List.of(fee(4L, 7)), List.of());
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
+        when(notifyApi.send(any()))
+                .thenReturn("request-id")
+                .thenThrow(new UpstreamUnavailableException("提交通知", new ResourceAccessException("I/O error: Read timed out")))
+                .thenThrow(new UpstreamCircuitOpenException(NotifyApiGateway.SEND_RESOURCE, "提交通知", null));
+
+        RemindScanResult result = remindService.scan();
+
+        assertTrue(result.circuitOpen());
+        assertEquals(3, result.scanned(), "处理到第三条就停了");
+        assertEquals(1, result.created());
+        assertEquals(1, result.failed());
+        // 一共只发出去三次调用；熔断之后的那一次不算失败，它本来就没有发出去，这条提醒留到下一轮
+        verify(notifyApi, times(3)).send(any());
+        // 后面那一批年费记录这一轮根本没去查
+        verify(patentFeeMapper, times(1)).selectUnpaidDueBetween(any(), any(), anyLong(), anyInt());
         verify(lock).unlock();
     }
 

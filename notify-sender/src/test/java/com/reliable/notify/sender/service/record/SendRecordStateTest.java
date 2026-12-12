@@ -16,6 +16,9 @@ import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
 import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.test.IntegrationTestBase;
 import jakarta.annotation.Resource;
+import io.micrometer.core.instrument.MeterRegistry;
+import com.reliable.notify.sender.service.outbox.SendOutboxWriter;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -68,6 +71,35 @@ class SendRecordStateTest extends IntegrationTestBase {
     @Resource
     private MockMvc mockMvc;
     @Resource
+    private SenderMetrics metrics;
+    @Resource
+    private MeterRegistry meters;
+    @Resource
+    private TransactionTemplate transactions;
+    @Resource
+    private SendOutboxWriter writer;
+
+    @Test
+    void metricsCountOnlyCommittedChangesAndSeparateScheduledWork() {
+        OutboxPayload source = message(PHONE);
+        var created = meters.counter("notify.sender.transitions", "from", "NEW", "to", "DEAD");
+        double before = created.count();
+        transactions.executeWithoutResult(tx -> {
+            transitionService.createMissingDeadRecord(source.requestId(), "SMS", PHONE);
+            tx.setRollbackOnly();
+        });
+        assertEquals(before, created.count());
+        sendRecordService.markDead(source);
+        assertEquals(before + 1, created.count());
+        writer.insert(source, null);
+        writer.insert(source, java.time.LocalDateTime.now().plusDays(1));
+        metrics.refresh();
+        assertEquals(1.0, meters.get("notify.sender.records.dead").gauge().value());
+        assertEquals(1.0, meters.get("notify.sender.outbox.ready").gauge().value());
+        assertEquals(1.0, meters.get("notify.sender.outbox.delayed").gauge().value());
+        assertTrue(meters.get("notify.sender.snapshot.timestamp.seconds").gauge().value() > 0);
+    }
+    @Resource
     private SendRecordService sendRecordService;
     @Resource
     private SendRecordTransitionService transitionService;
@@ -114,6 +146,23 @@ class SendRecordStateTest extends IntegrationTestBase {
     // ====================================
     // 死信
     // ====================================
+
+    @Test
+    void missingRecordCanBeRetriedAfterDuplicateDeadLetters() {
+        OutboxPayload original = message(PHONE);
+        sendRecordService.markDead(original);
+        sendRecordService.markDead(original);
+        SendRecordDO record = sendRecordMapper.selectOne(Wrappers.lambdaQuery(SendRecordDO.class)
+                .eq(SendRecordDO::getRequestId, original.requestId()));
+        assertEquals("DEAD", record.getStatus());
+        assertEquals(0, record.getAttempts());
+        assertEquals("DEAD", lastLog(record).getToStatus());
+        assertEquals(1L, sendRecordLogMapper.selectCount(Wrappers.lambdaQuery(SendRecordLogDO.class)
+                .eq(SendRecordLogDO::getRecordId, record.getId())).longValue());
+        sendRecordService.retryDeadRecord(record.getId());
+        assertEquals("PENDING", reload(record).getStatus());
+        sendOutboxOf(original.requestId());
+    }
 
     @Test
     void testMarkDeadOnlyTouchesRecordsNotYetFinal() {

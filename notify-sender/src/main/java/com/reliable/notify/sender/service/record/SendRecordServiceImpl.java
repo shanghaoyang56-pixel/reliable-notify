@@ -24,6 +24,7 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -181,13 +182,13 @@ public class SendRecordServiceImpl implements SendRecordService {
         }
 
         // 4.3 渠道限流：拿不到令牌。这不算发送失败，不占 RocketMQ 的重试次数，退回去等一会儿再投递。
-        //     越是反复被推迟，等得越久
+        //     默认按渠道配额排队，关闭排队时按次数退避
         if (!rateLimiter.tryAcquire(channel)) {
             // 名额先还回去，下一次重新处理时会重新占
             ticket.release();
             int timesDeferred = (record.getDeferCount() != null ? record.getDeferCount() : 0) + 1;
             transitionService.deferForRateLimit(message, record, attempt,
-                    "渠道限流（" + rateLimiter.describeRule(channel) + "），没有发送", rateLimiter.nextDeferDelayMs(timesDeferred));
+                    "渠道限流（" + rateLimiter.describeRule(channel) + "），没有发送", rateLimiter.nextDeferDelayMs(channel, timesDeferred));
             return Outcome.DEFERRED;
         }
 
@@ -248,10 +249,33 @@ public class SendRecordServiceImpl implements SendRecordService {
         List<SendRecordDO> records;
         if (payload.recordId() != null) {
             SendRecordDO target = sendRecordMapper.selectById(payload.recordId());
-            records = target != null ? List.of(target) : List.of();
+            if (target == null || !payload.requestId().equals(target.getRequestId())) {
+                log.error("[markDead] 定向死信找不到匹配记录，requestId={}，recordId={}", payload.requestId(), payload.recordId());
+                return;
+            }
+            records = List.of(target);
         } else {
             records = sendRecordMapper.selectList(Wrappers.lambdaQuery(SendRecordDO.class)
                     .eq(SendRecordDO::getRequestId, payload.requestId()));
+        }
+
+        int created = 0;
+        if (!payload.isTargeted()) {
+            // 旧格式没有接收人，完全没有记录时才依赖 API，避免影响已有记录的死信处理。
+            OutboxPayload source = records.isEmpty() && !payload.isComplete() ? completePayload(payload) : payload;
+            if (source != null && source.channel() != null && source.receivers() != null) {
+                var missing = new LinkedHashSet<>(source.receivers());
+                for (SendRecordDO record : records) {
+                    if (source.channel().equals(record.getChannel())) {
+                        missing.remove(record.getReceiver());
+                    }
+                }
+                for (String receiver : missing) {
+                    if (transitionService.createMissingDeadRecord(payload.requestId(), source.channel(), receiver)) {
+                        created++;
+                    }
+                }
+            }
         }
 
         int marked = 0;
@@ -264,8 +288,8 @@ public class SendRecordServiceImpl implements SendRecordService {
                 }
             }
         }
-        log.warn("[markDead][消息进入死信队列。requestId: {}，共 {} 条发送记录，其中 {} 条标为 DEAD]",
-                payload.requestId(), records.size(), marked);
+        log.warn("[markDead][消息进入死信队列。requestId: {}，已有 {} 条，转为 DEAD {} 条，补建 DEAD {} 条]",
+                payload.requestId(), records.size(), marked, created);
     }
 
     // ====================================

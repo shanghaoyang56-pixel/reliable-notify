@@ -10,6 +10,7 @@ import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
 import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.sender.service.outbox.SendOutboxWriter;
 import jakarta.annotation.Resource;
+import org.springframework.context.ApplicationEventPublisher;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -62,6 +63,8 @@ public class SendRecordTransitionService {
     private SendOutboxWriter sendOutboxWriter;
     @Resource
     private Clock clock;
+    @Resource
+    private ApplicationEventPublisher events;
 
     /**
      * 第一次处理这条消息：插入一条 PENDING 记录。
@@ -148,7 +151,7 @@ public class SendRecordTransitionService {
      *
      * 这里不走 RocketMQ 的消费重试，原因是重试次数有限（本项目只重试 3 次），渠道一直很忙的话，
      * 一条消息重试几次都没排上就会被送进死信队列。限流是「等一等再发」，不是「发失败了」。
-     * 要等多久由调用方算（见 ChannelRateLimiter#nextDeferDelayMs）：越是被反复推迟，等得越久
+     * 要等多久由调用方算（见 ChannelRateLimiter#nextDeferDelayMs）：默认按渠道配额排队
      *
      * @param payload 这条通知的消息体，重新投递时原样带上
      * @param attempt 抢占时拿到的号
@@ -187,6 +190,26 @@ public class SendRecordTransitionService {
         log.info("[defer][记录 {}，requestId: {}，{}]", record.getId(), record.getRequestId(), detail);
         // 和改状态在同一个事务里：状态退回去了，就一定有一条消息会把它重新带回来
         sendOutboxWriter.insert(payload.forRecord(record.getId()), retryAt);
+    }
+
+    /** 首次建档前就已耗尽重试。直接写终态，避免暴露可被普通消费者抢占的 PENDING。 */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean createMissingDeadRecord(String requestId, String channel, String receiver) {
+        SendRecordDO record = new SendRecordDO();
+        record.setRequestId(requestId);
+        record.setChannel(channel);
+        record.setReceiver(receiver);
+        record.setStatus(DEAD.name());
+        record.setAttempts(0);
+        record.setFailReason("消息进入死信队列时没有发送记录，等待人工核查");
+        try {
+            sendRecordMapper.insert(record);
+        } catch (org.springframework.dao.DuplicateKeyException concurrentInsert) {
+            // 查询后已有其他消费者建档，不覆盖它的状态。
+            return false;
+        }
+        insertLog(record.getId(), requestId, "", DEAD.name(), record.getFailReason());
+        return true;
     }
 
     /**
@@ -256,5 +279,6 @@ public class SendRecordTransitionService {
         sendRecordLog.setToStatus(toStatus);
         sendRecordLog.setDetail(TextUtils.truncate(detail, DETAIL_MAX_LENGTH));
         sendRecordLogMapper.insert(sendRecordLog);
+        events.publishEvent(new SenderMetrics.Transition(fromStatus, toStatus));
     }
 }

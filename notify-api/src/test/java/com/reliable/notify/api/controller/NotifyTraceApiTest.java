@@ -9,6 +9,7 @@ import com.reliable.notify.api.dal.mysql.OutboxMessageMapper;
 import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.common.mq.OutboxPayload;
 import com.reliable.notify.common.rpc.SendTrace;
+import com.reliable.notify.common.vo.NotifyTraceRespVO;
 import com.reliable.notify.common.vo.OutboxTraceRespVO;
 import com.reliable.notify.common.vo.SendRecordTraceRespVO;
 import com.reliable.notify.test.IntegrationTestBase;
@@ -20,6 +21,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -105,7 +107,9 @@ class NotifyTraceApiTest extends IntegrationTestBase {
                 .andExpect(jsonPath("$.data.records[0].attempts").value(5))
                 .andExpect(jsonPath("$.data.sendOutbox.length()").value(1))
                 .andExpect(jsonPath("$.data.sendOutbox[0].id").value(901))
-                .andExpect(jsonPath("$.data.sendOutbox[0].payload").value(retryOutbox.getPayload()));
+                .andExpect(jsonPath("$.data.sendOutbox[0].payload").value(retryOutbox.getPayload()))
+                // 两部分数据都齐，没有缺的
+                .andExpect(jsonPath("$.data.missingParts.length()").value(0));
 
         // 是向发送服务要来的，不是自己查的（这里的账号也查不到）
         verify(notifySenderClient).sendTrace(requestId);
@@ -117,12 +121,47 @@ class NotifyTraceApiTest extends IntegrationTestBase {
         // 消息还在路上，发送服务那边什么都没有
         when(notifySenderClient.sendTrace(requestId)).thenReturn(CommonResult.success(SendTrace.empty()));
 
+        // 「还没有数据」是空列表，不是缺：和下面「发送服务不可用」的那种情况要分得开
         mockMvc.perform(get("/notify/{requestId}/trace", requestId))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.requestId").value(requestId))
                 .andExpect(jsonPath("$.data.outbox.length()").value(1))
                 .andExpect(jsonPath("$.data.records.length()").value(0))
-                .andExpect(jsonPath("$.data.sendOutbox.length()").value(0));
+                .andExpect(jsonPath("$.data.sendOutbox.length()").value(0))
+                .andExpect(jsonPath("$.data.missingParts.length()").value(0));
+    }
+
+    @Test
+    void testSenderIsDownGivesTheApiPartAndNamesWhatIsMissing() throws Exception {
+        String requestId = insertRequest();
+        // 发送服务连不上（Feign 在超时或者连接被拒之后抛的就是这类异常）
+        when(notifySenderClient.sendTrace(requestId))
+                .thenThrow(new ResourceAccessException("I/O error on GET request for \"http://notify-sender/internal/...\": Connection refused"));
+
+        // 不整个报错：接入服务自己的那一部分照样返回，发送服务那两部分是 null，缺了什么写在 missingParts 里
+        mockMvc.perform(get("/notify/{requestId}/trace", requestId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.requestId").value(requestId))
+                .andExpect(jsonPath("$.data.outbox.length()").value(1))
+                .andExpect(jsonPath("$.data.records").doesNotExist())
+                .andExpect(jsonPath("$.data.sendOutbox").doesNotExist())
+                .andExpect(jsonPath("$.data.missingParts[0]").value(NotifyTraceRespVO.MISSING_RECORDS))
+                .andExpect(jsonPath("$.data.missingParts[1]").value(NotifyTraceRespVO.MISSING_SEND_OUTBOX))
+                .andExpect(jsonPath("$.data.missingParts.length()").value(2));
+    }
+
+    @Test
+    void testSenderAnsweringNonsenseIsTreatedAsUnavailable() throws Exception {
+        String requestId = insertRequest();
+        // 连上了，但没有给出正常的数据：和连不上同样处理
+        when(notifySenderClient.sendTrace(requestId)).thenReturn(CommonResult.success(null));
+
+        mockMvc.perform(get("/notify/{requestId}/trace", requestId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outbox.length()").value(1))
+                .andExpect(jsonPath("$.data.records").doesNotExist())
+                .andExpect(jsonPath("$.data.missingParts.length()").value(2));
     }
 
     @Test

@@ -14,13 +14,28 @@ import com.reliable.notify.common.rpc.SendTrace;
 import com.reliable.notify.common.vo.NotifyTraceRespVO;
 import com.reliable.notify.common.vo.OutboxTraceRespVO;
 import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * 链路查询：把一条通知在接入服务这里的数据（通知请求、它写的 outbox 消息）和在发送服务那边的数据
+ * （发送记录、状态变更历史、发送服务写的延迟投递消息）拼在一起返回。
+ *
+ * 两部分数据归两个服务，只能向发送服务去要。要不到的时候（发送服务停了、卡住了，参见 application.yml 里的 Feign 超时）
+ * 不整个报错：接入服务自己的那一部分照样返回，缺的部分在 missingParts 里标出来。
+ * 「发送服务不可用」和「发送服务那边还没有数据」是两回事，后者返回的是空列表，前者对应的部分是 null
+ */
+@Slf4j
 @Service
 public class NotifyTraceServiceImpl implements NotifyTraceService {
+
+    /**
+     * 两个部分都在发送服务那边，向它要一次。要不到就是两样一起缺
+     */
+    private static final List<String> SENDER_PARTS = List.of(NotifyTraceRespVO.MISSING_RECORDS, NotifyTraceRespVO.MISSING_SEND_OUTBOX);
 
     @Resource
     private NotifyRequestMapper notifyRequestMapper;
@@ -61,20 +76,35 @@ public class NotifyTraceServiceImpl implements NotifyTraceService {
         // 3. 发送记录、状态变更历史、发送服务自己写的延迟投递消息。这些归发送服务，别的账号读不到，只能向它要，
         //    到这里是一次服务之间的调用（单体时是同一个库里直接查）
         SendTrace sendTrace = sendTraceOf(requestId);
-        trace.setRecords(sendTrace.records());
-        trace.setSendOutbox(sendTrace.sendOutbox());
+        if (sendTrace == null) {
+            // 要不到：这两部分是 null，并在 missingParts 里写明。查链路的人看得出「是没有」还是「没查到」
+            trace.setRecords(null);
+            trace.setSendOutbox(null);
+            trace.setMissingParts(SENDER_PARTS);
+        } else {
+            trace.setRecords(sendTrace.records());
+            trace.setSendOutbox(sendTrace.sendOutbox());
+            trace.setMissingParts(List.of());
+        }
         return trace;
     }
 
     /**
-     * 向发送服务取这个请求在它那边的链路数据
+     * 向发送服务取这个请求在它那边的链路数据。
+     *
+     * @return 链路数据；发送服务不可用（连不上、超时、答非所问）时返回 null，不让整个查询失败
      */
     private SendTrace sendTraceOf(String requestId) {
-        CommonResult<SendTrace> result = notifySenderClient.sendTrace(requestId);
-        if (result == null || result.getData() == null) {
-            throw new IllegalStateException("发送服务没有返回请求 " + requestId + " 的链路数据");
+        try {
+            CommonResult<SendTrace> result = notifySenderClient.sendTrace(requestId);
+            if (result == null || result.getData() == null) {
+                throw new IllegalStateException("发送服务没有返回请求 " + requestId + " 的链路数据");
+            }
+            return result.getData();
+        } catch (RuntimeException ex) {
+            log.warn("[getTrace][发送服务暂时不可用，链路里缺它那部分的数据。requestId: {}。原因: {}]", requestId, ex.toString());
+            return null;
         }
-        return result.getData();
     }
 
     private static OutboxTraceRespVO toOutboxTrace(OutboxMessageDO outboxMessage) {

@@ -39,6 +39,7 @@ class RateLimitComposeTest extends ComposeTestBase {
         try {
             // 2. 一次性提交 30 条短信。接收人各不相同，避开频次去重的干扰
             int count = 30;
+            long start = System.nanoTime();
             List<String> phones = new ArrayList<>();
             List<String> requestIds = new ArrayList<>();
             for (int i = 0; i < count; i++) {
@@ -51,6 +52,7 @@ class RateLimitComposeTest extends ComposeTestBase {
             await(() -> requestIds.stream().allMatch(requestId -> isSuccess(requestId)),
                     Duration.ofSeconds(90), () -> "有消息在 90 秒内没有发出去，状态：" + describe(requestIds));
 
+            long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
             // 4. 限流确实起过作用：至少有一条记录被推迟过。
             //    被推迟的记录最后只调用了一次渠道（attempts = 1），说明「推迟」没有被算成一次失败的尝试
             int deferred = 0;
@@ -63,7 +65,7 @@ class RateLimitComposeTest extends ComposeTestBase {
                 }
             }
             assertTrue(deferred > 0, "30 条短信挤在 5 条 / 秒的限额下，应该有消息被推迟过，实际 0 条");
-            System.out.println("[ratelimit] 30 条短信，限流 5 条 / 秒，其中 " + deferred + " 条被推迟后发出");
+            System.out.println("[ratelimit] 30 条短信，限流 5 条 / 秒，其中 " + deferred + " 条被推迟后发出，提交到全部成功耗时 " + elapsedMs + " ms");
 
             // 5. 对账：被推迟过的记录每条也只发了 1 次
             assertReconciled();

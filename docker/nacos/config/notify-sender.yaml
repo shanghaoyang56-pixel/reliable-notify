@@ -15,8 +15,8 @@ notify:
   # 渠道限流：每个渠道一条规则，interval-ms 毫秒内最多调用渠道 rate 次。额度存在 Redis 里，多个实例共用一份
   rate-limit:
     enabled: true
-    # 被限流的消息隔多久重新投递。第 n 次被推迟后等 defer-delay-ms 的 2^(n-1) 倍，封顶 defer-max-ms；
-    # 实际再乘 1 ~ 2 倍的随机量，让同一批被推迟的消息错开回来
+    # 默认从 defer-delay-ms 开始按渠道配额安排重投。关闭 paced-retry 后改用指数退避。
+    # 排队达到 defer-max-ms 后随机等上限的 1～2 倍；指数退避模式每次都加随机量
     defer-delay-ms: 1000
     defer-max-ms: 30000
     rules:

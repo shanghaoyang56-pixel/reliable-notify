@@ -115,4 +115,76 @@ class ChannelRateLimiterTest {
 
         assertEquals("每 1000 毫秒最多 20 条", rateLimiter.describeRule(Channel.SMS));
     }
+
+    @Test
+    void batchUsesTwentySlotsPerSecondInsteadOfRetryingAllAtOnce() {
+        rateLimiter.setRandom(bound -> 0);
+        for (int i = 0; i < 580; i++) {
+            assertEquals(1000, rateLimiter.nextDeferDelayMs(1));
+            assertEquals(1000 + 50L * i, rateLimiter.schedule(Channel.SMS, 1, 0));
+        }
+        assertEquals(30000, rateLimiter.schedule(Channel.SMS, 1, 0));
+        rateLimiter.setRandom(bound -> bound - 1);
+        assertEquals(59999, rateLimiter.schedule(Channel.SMS, 1, 0));
+        assertEquals(1000, rateLimiter.schedule(Channel.SMS, 8, 60000));
+    }
+
+    @Test
+    void concurrentReservationsAreDistinctAndChannelsAreIndependent() {
+        long[] slots = java.util.stream.IntStream.range(0, 200).parallel()
+                .mapToLong(i -> rateLimiter.schedule(Channel.SMS, 1, 0)).sorted().toArray();
+        for (int i = 0; i < slots.length; i++) {
+            assertEquals(1000 + 50L * i, slots[i]);
+        }
+        assertEquals(1000, rateLimiter.schedule(Channel.EMAIL, 1, 0));
+        assertEquals(1020, rateLimiter.schedule(Channel.EMAIL, 1, 0));
+        RateLimitProperties.Rule changed = new RateLimitProperties.Rule();
+        changed.setRate(5);
+        changed.setIntervalMs(1000);
+        properties.setRules(Map.of(Channel.SMS, changed));
+        assertEquals(1000, rateLimiter.schedule(Channel.SMS, 1, 0));
+        assertEquals(1200, rateLimiter.schedule(Channel.SMS, 1, 0));
+    }
+
+    @Test
+    void switchRestoresExponentialBackoff() {
+        ReflectionTestUtils.setField(rateLimiter, "pacedRetry", false);
+        rateLimiter.setRandom(bound -> 0);
+        assertEquals(4000, rateLimiter.schedule(Channel.SMS, 3, 0));
+    }
+
+    @Test
+    void compareBacklogWithSecondPrecisionAndFixedSeed() {
+        int baseline = drainSeconds(false);
+        int paced = drainSeconds(true);
+        System.out.printf("Simulated seconds: baseline=%d paced=%d%n", baseline, paced);
+        org.junit.jupiter.api.Assertions.assertTrue(paced < baseline);
+    }
+
+    // 理想化单实例，按整秒补充配额，忽略数据库和 MQ 处理耗时。
+    private int drainSeconds(boolean paced) {
+        ReflectionTestUtils.setField(rateLimiter, "pacedRetry", paced);
+        java.util.Random random = new java.util.Random(42);
+        rateLimiter.setRandom(random::nextLong);
+        record Retry(int second, int attempt, int id) {}
+        var queue = new java.util.PriorityQueue<>(java.util.Comparator.comparingInt(Retry::second)
+                .thenComparingInt(Retry::id));
+        for (int i = 0; i < 1400; i++) {
+            queue.add(new Retry(0, 1, i));
+        }
+        int second = 0;
+        int remaining = 20;
+        while (!queue.isEmpty()) {
+            Retry item = queue.remove();
+            if (item.second() != second) {
+                second = item.second();
+                remaining = 20;
+            }
+            if (remaining-- <= 0) {
+                long delay = rateLimiter.schedule(Channel.SMS, item.attempt(), second * 1000L);
+                queue.add(new Retry(second + Math.max(1, (int) (delay / 1000)), item.attempt() + 1, item.id()));
+            }
+        }
+        return second + 1;
+    }
 }

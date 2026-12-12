@@ -8,6 +8,7 @@ import org.redisson.api.RateLimiterConfig;
 import org.redisson.api.RateType;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.RedisException;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -26,6 +27,43 @@ import java.util.function.LongUnaryOperator;
 @Component
 @Slf4j
 public class ChannelRateLimiter {
+
+    @Value("${notify.paced-retry:true}")
+    private boolean pacedRetry = true;
+
+    // 每个实例只估算下次尝试时间。重投时仍须通过 Redis 的全局限流。
+    private final Map<Channel, Cursor> cursors = new ConcurrentHashMap<>();
+
+    private record Cursor(long rate, long interval, double nextMs) {}
+
+    public long nextDeferDelayMs(Channel channel, int timesDeferred) {
+        return schedule(channel, timesDeferred, System.nanoTime() / 1_000_000L);
+    }
+
+    long schedule(Channel channel, int timesDeferred, long nowMs) {
+        RateLimitProperties.Rule rule = currentRule(channel);
+        if (!pacedRetry || rule == null) {
+            return nextDeferDelayMs(timesDeferred);
+        }
+        long start = properties.getDeferDelayMs();
+        if (start <= 0) {
+            return 0;
+        }
+        long cap = Math.max(start, properties.getDeferMaxMs());
+        long rate = rule.getRate();
+        long interval = rule.getIntervalMs();
+        double step = (double) interval / rate;
+        // 只在计算本地游标时串行，锁内不访问 Redis 或数据库。
+        Cursor cursor = cursors.compute(channel, (key, old) -> {
+            double earliest = (double) nowMs + start;
+            double slot = old != null && old.rate == rate && old.interval == interval
+                    ? Math.max(earliest, old.nextMs) : earliest;
+            return new Cursor(rate, interval, Math.min(slot, (double) nowMs + cap) + step);
+        });
+        long delay = Math.round(cursor.nextMs - step - nowMs);
+        // 超出排程范围的积压随机分散，避免所有消息在上限处同时回来。
+        return delay >= cap ? cap + random.applyAsLong(cap) : delay;
+    }
 
     private static final String KEY_PREFIX = "notify:rate-limiter:";
 

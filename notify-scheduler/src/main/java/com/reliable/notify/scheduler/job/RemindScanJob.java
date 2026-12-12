@@ -25,7 +25,11 @@ public class RemindScanJob {
     public void scan() {
         try {
             RemindScanResult result = remindService.scan();
-            log.info("[scan][定时提醒扫描完成：{}]", result);
+            if (result.circuitOpen()) {
+                log.warn("[scan][定时提醒扫描提前结束：接入服务的熔断器打开了，没提交成功的留到下一轮。{}]", result);
+            } else {
+                log.info("[scan][定时提醒扫描完成：{}]", result);
+            }
         } catch (Exception ex) {
             // 后台任务：任何异常都不能让调度线程死掉。
             // 这一天漏掉的提醒节点，下一次扫描时会被补上（见 RemindServiceImpl 里找提醒节点的逻辑）

@@ -1,7 +1,6 @@
 package com.reliable.notify.common.vo;
 
 import io.swagger.v3.oas.annotations.media.Schema;
-
 import java.time.LocalDate;
 
 /**
@@ -14,8 +13,10 @@ import java.time.LocalDate;
  * @param created      这次新生成了多少条通知请求
  * @param duplicated   有多少次是「这个提醒节点已经提醒过」，被 biz_key 唯一索引挡掉的
  * @param failed       有多少条通知请求生成失败
+ * @param circuitOpen  true 表示扫到一半接入服务的熔断器打开了，这一轮提前结束，后面的年费记录这一轮没有处理。
+ *                     没提交成功的提醒留到下一轮扫描再生成，不会漏
  */
 @Schema(description = "一次提醒扫描的统计")
 public record RemindScanResult(LocalDate date, boolean lockAcquired, boolean skipped,
-                               int scanned, int created, int duplicated, int failed) {
+                               int scanned, int created, int duplicated, int failed, boolean circuitOpen) {
 }

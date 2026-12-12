@@ -44,7 +44,7 @@ public class RateLimitProperties extends DynamicConfig<RateLimitProperties.Confi
     }
 
     /**
-     * 被限流的消息隔多久重新投递（毫秒）。这是第一次被推迟后的等待时间，之后每再推迟一次翻倍
+     * 被限流的消息隔多久重新投递（毫秒）。默认是排队的最短等待，指数退避模式下是初始等待
      */
     public long getDeferDelayMs() {
         return current().deferDelayMs();
@@ -55,7 +55,7 @@ public class RateLimitProperties extends DynamicConfig<RateLimitProperties.Confi
     }
 
     /**
-     * 被限流的消息最长等多久再重新投递（毫秒），等待时间翻倍到这里就不再涨
+     * 排队或指数退避的基准上限（毫秒），达到上限后附加随机等待
      */
     public long getDeferMaxMs() {
         return current().deferMaxMs();
