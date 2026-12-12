@@ -11,26 +11,39 @@ spring:
     # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
   cloud:
+    nacos:
+      # Nacos 的地址。compose 里的 Nacos 映射在宿主机的 8848 上，网关也在宿主机上启动，所以连 127.0.0.1。
+      # 要连别的 Nacos 时用环境变量 NACOS_ADDR 覆盖，写成「主机:端口」
+      server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+      discovery:
+        # 注册到 Nacos 上的地址，含义见 notify-api 的 application.yml
+        ip: ${NACOS_DISCOVERY_IP:127.0.0.1}
+    loadbalancer:
+      cache:
+        # 不缓存从 Nacos 拿到的实例列表，理由见 notify-api 的 application.yml
+        enabled: false
     gateway:
       routes:
-        # 写在前面的先匹配。所以更具体的 /notify/send-sync 要放在 /notify/** 的前面
+        # 写在前面的先匹配。所以更具体的 /notify/send-sync 要放在 /notify/** 的前面。
+        # 目标写成 lb://服务名：每来一个请求，按服务名到 Nacos 里查这个服务当前的实例列表，挑一个转发过去。
+        # 服务起几个实例、各自在哪个端口，网关都不用知道。只在服务之间调用的 /internal/** 不在这里路由，外面访问不到
         - id: notify-sender-sync
-          uri: http://127.0.0.1:${SENDER_PORT:9102}
+          uri: lb://notify-sender
           predicates:
             # 同步对照接口（只在压测时打开）在发送服务里，渠道处理器都在那边
             - Path=/notify/send-sync
         - id: notify-api
-          uri: http://127.0.0.1:${API_PORT:9101}
+          uri: lb://notify-api
           predicates:
             # 提交通知、查询链路
             - Path=/notify/**
         - id: notify-sender
-          uri: http://127.0.0.1:${SENDER_PORT:9102}
+          uri: lb://notify-sender
           predicates:
             # 渠道限流、夜间屏蔽、mock 短信、人工补偿
             - Path=/admin/mock-sms/**,/admin/quiet-hours/**,/admin/rate-limit/**,/admin/records/**
         - id: notify-scheduler
-          uri: http://127.0.0.1:${SCHEDULER_PORT:9103}
+          uri: lb://notify-scheduler
           predicates:
             # 定时提醒
             - Path=/admin/remind/**

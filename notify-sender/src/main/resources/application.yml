@@ -4,13 +4,32 @@ server:
 
 spring:
   application:
-    # 服务名。注册到 Nacos 时用的就是它，别的服务也按这个名字找到它
+    # 服务名。注册到 Nacos 时用的就是它，别的服务也按这个名字找到它。配置中心里的 dataId 也和它一致（见下面的 config.import）
     name: notify-sender
   config:
-    # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
-    # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
-    import: optional:file:.env[.properties],optional:file:../.env[.properties]
+    import:
+      # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
+      # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
+      - optional:file:.env[.properties]
+      - optional:file:../.env[.properties]
+      # 配置中心：从 Nacos 读 notify-sender.yaml（分组 DEFAULT_GROUP），渠道限流、夜间屏蔽、mock 短信的配置在这里面。
+      # optional：Nacos 里还没有这份配置时照常启动，各项用默认值。发布之后 Nacos 会把变更推下来，不用重启（见 DynamicConfig）。
+      # 默认内容在 docker/nacos/config/notify-sender.yaml，由 compose 启动时的 nacos-config-init 发布
+      - optional:nacos:notify-sender.yaml
   cloud:
+    nacos:
+      # Nacos 的地址。compose 里的 Nacos 映射在宿主机的 8848 上，服务也在宿主机上启动，所以连 127.0.0.1。
+      # 要连别的 Nacos 时用环境变量 NACOS_ADDR 覆盖，写成「主机:端口」
+      server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+      discovery:
+        # 注册到 Nacos 上的地址。写死 127.0.0.1：不写的话客户端会自己挑一块网卡（局域网地址、虚拟网卡都可能），
+        # 同一台机器上互相调用用回环地址最稳。部署到容器或别的机器上时用环境变量 NACOS_DISCOVERY_IP 指定对外地址
+        ip: ${NACOS_DISCOVERY_IP:127.0.0.1}
+    loadbalancer:
+      cache:
+        # 不缓存从 Nacos 拿到的实例列表。默认会缓存 35 秒：本地起停一个服务之后，别的服务最长要 35 秒才发现，
+        # 这期间还会把请求发到已经停掉的实例上。关掉之后每次调用都拿最新的列表（Nacos 客户端自己有一份内存里的列表，由 Nacos 推送更新），开销很小
+        enabled: false
     openfeign:
       client:
         config:
@@ -65,9 +84,6 @@ rocketmq:
 notify:
   # 通知消息所在的 Topic，要和 notify-api 里的一致。接入服务最初投递的和这里重新投递的进的是同一个 Topic
   topic: notify-send-topic
-  clients:
-    # 接入服务的地址。人工补偿和 SENDING 超时重发时，要通过它取回这条通知的内容（通知请求和模板归接入服务）
-    api-url: http://127.0.0.1:${API_PORT:9101}
   # 发送服务自己的本地消息表 send_outbox 的转发器。被渠道限流、被夜间屏蔽推迟的消息，人工补偿、SENDING 超时重发的消息
   # 都写在这张表里，由它投递到 RocketMQ。参数的含义和接入服务的 notify.outbox 一样
   send-outbox:
@@ -94,36 +110,10 @@ notify:
     email:
       # 发件人地址。Mailpit 只收不投，填什么都行
       from: notify@example.com
-    # mock 短信渠道。运行时可以通过 PUT /admin/mock-sms/config 修改，不用重启
-    mock-sms:
-      # 模拟供应商的处理耗时，单位毫秒
-      delay-ms: 50
-      # 失败率，0.0 ~ 1.0
-      fail-rate: 0.0
-      # 失败时模拟哪种错误：RETRYABLE 系统繁忙，NON_RETRYABLE 号码异常
-      fail-kind: RETRYABLE
-  # 渠道限流：每个渠道一条规则，interval-ms 毫秒内最多调用渠道 rate 次
-  rate-limit:
-    # 总开关。运行时可以用 PUT /admin/rate-limit/config 改，不用重启
-    enabled: true
-    # 被限流的消息隔多久重新投递。第 n 次被推迟后等 defer-delay-ms 的 2^(n-1) 倍，封顶 defer-max-ms；
-    # 实际再乘 1 ~ 2 倍的随机量，让同一批被推迟的消息错开回来
-    defer-delay-ms: 1000
-    defer-max-ms: 30000
-    # 没有配置规则的渠道不限流。额度是多个应用实例共用的一份
-    rules:
-      EMAIL:
-        rate: 50
-        interval-ms: 1000
-      SMS:
-        rate: 20
-        interval-ms: 1000
-  # 夜间屏蔽：这段时间里的非紧急通知推迟到结束时间再发，紧急通知（模板的 urgent = 1）不受影响
-  quiet-hours:
-    # 运行时可以用 PUT /admin/quiet-hours/config 改，不用重启
-    enabled: true
-    start: "22:00"
-    end: "08:00"
+    # mock 短信渠道的配置（延迟、失败率、失败类型）不在这里：由 Nacos 配置中心下发，见文件开头的 config.import。
+    # 渠道限流（notify.rate-limit）和夜间屏蔽（notify.quiet-hours）同理。
+    # 这三处的默认值在 docker/nacos/config/notify-sender.yaml，代码里也有一份同样的默认值（Nacos 里没有配置时用）。
+    # 运行时在 Nacos 控制台里改，所有实例自动生效；GET /admin/rate-limit/config 等三个接口可以查看当前生效的值
   # 同步对照接口 POST /notify/send-sync 的开关。打开后可以在请求线程里直接调渠道，不写库、不进队列，
   # 只用来在压测时和异步接口比接口延迟。平时保持 false
   compare:

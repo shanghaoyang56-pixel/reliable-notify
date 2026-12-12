@@ -87,7 +87,7 @@ class DeadLetterComposeTest extends ComposeTestBase {
     }
 
     @AfterEach
-    void restoreMockSmsConfig() {
+    void restoreMockSmsConfig() throws Exception {
         // 即使中途断言失败，也要把失败率恢复成 0，不影响后面的用例
         setMockSmsConfig(50, 0.0, MockSmsFailKind.RETRYABLE);
     }

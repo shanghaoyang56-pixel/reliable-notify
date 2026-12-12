@@ -31,6 +31,20 @@
             <artifactId>spring-cloud-gateway-server-webflux</artifactId>
         </dependency>
 
+        <!-- 注册中心：网关自己也注册到 Nacos；路由的目标写成 lb://服务名，按服务名在 Nacos 里找地址 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!--
+          客户端负载均衡：lb:// 这样的路由目标靠它把服务名换成某个实例的地址。
+          gateway 和 nacos-discovery 两个 starter 都不会把它带进来（见 target/runtime-classpath.txt），要自己声明
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

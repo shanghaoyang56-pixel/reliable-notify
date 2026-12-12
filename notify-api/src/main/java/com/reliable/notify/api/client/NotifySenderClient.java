@@ -15,8 +15,11 @@ import org.springframework.web.bind.annotation.RequestBody;
  *
  * 发送记录、状态变更日志、发送服务自己的本地消息表都归发送服务，这个服务的账号读不到它们，
  * 要展示给业务方看（链路查询）只能找它要
+ *
+ * name 是对方在 Nacos 上注册的服务名（它的 spring.application.name）。不写 url：每次调用先到 Nacos 查这个服务当前的实例，挑一个连过去。
+ * 发送服务起几个实例、在哪个端口，这里都不用知道
  */
-@FeignClient(name = "notify-sender", url = "${notify.clients.sender-url}", configuration = RpcClientConfiguration.class)
+@FeignClient(name = "notify-sender", configuration = RpcClientConfiguration.class)
 public interface NotifySenderClient {
 
     /**

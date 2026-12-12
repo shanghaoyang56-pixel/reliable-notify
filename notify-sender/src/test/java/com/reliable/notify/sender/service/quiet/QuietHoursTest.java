@@ -30,7 +30,7 @@ class QuietHoursTest {
 
     @BeforeEach
     void setUp() {
-        properties = new QuietHoursProperties();
+        properties = QuietHoursProperties.withDefaults();
         quietHours = new QuietHours();
         ReflectionTestUtils.setField(quietHours, "properties", properties);
     }

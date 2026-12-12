@@ -11,6 +11,19 @@ spring:
     # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
   cloud:
+    nacos:
+      # Nacos 的地址。compose 里的 Nacos 映射在宿主机的 8848 上，服务也在宿主机上启动，所以连 127.0.0.1。
+      # 要连别的 Nacos 时用环境变量 NACOS_ADDR 覆盖，写成「主机:端口」
+      server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+      discovery:
+        # 注册到 Nacos 上的地址。写死 127.0.0.1：不写的话客户端会自己挑一块网卡（局域网地址、虚拟网卡都可能），
+        # 同一台机器上互相调用用回环地址最稳。部署到容器或别的机器上时用环境变量 NACOS_DISCOVERY_IP 指定对外地址
+        ip: ${NACOS_DISCOVERY_IP:127.0.0.1}
+    loadbalancer:
+      cache:
+        # 不缓存从 Nacos 拿到的实例列表。默认会缓存 35 秒：本地起停一个服务之后，别的服务最长要 35 秒才发现，
+        # 这期间还会把请求发到已经停掉的实例上。关掉之后每次调用都拿最新的列表（Nacos 客户端自己有一份内存里的列表，由 Nacos 推送更新），开销很小
+        enabled: false
     openfeign:
       client:
         config:
@@ -44,12 +57,8 @@ mybatis-plus:
     banner: false
 
 notify:
-  clients:
-    # 接入服务：提醒通过它的发送接口提交（POST /notify/send），模板的渠道也向它要
-    api-url: http://127.0.0.1:${API_PORT:9101}
-    # 发送服务：清理时通知它删自己名下过期的状态变更日志和 send_outbox 消息
-    sender-url: http://127.0.0.1:${SENDER_PORT:9102}
-  # 定时提醒：扫描 patent_fee 表，给到了提醒节点的专利年费生成通知请求
+  # 定时提醒：扫描 patent_fee 表，给到了提醒节点的专利年费生成通知请求。
+  # 提醒通过接入服务的发送接口（POST /notify/send）提交，接入服务的地址在 Nacos 里按服务名 notify-api 查，不写在配置里
   remind:
     # 每天几点扫一次。也可以随时用 POST /admin/remind/scan 手动触发
     cron: "0 0 9 * * *"

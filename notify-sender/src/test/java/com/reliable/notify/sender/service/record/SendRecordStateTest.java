@@ -281,30 +281,32 @@ class SendRecordStateTest extends IntegrationTestBase {
     }
 
     // ====================================
-    // 接口：mock 短信配置、同步对照
+    // 接口：mock 短信配置查询、同步对照
     // ====================================
 
     @Test
     void testMockSmsConfigApi() throws Exception {
-        mockMvc.perform(put("/admin/mock-sms/config")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"delayMs\": 10, \"failRate\": 1.0, \"failKind\": \"NON_RETRYABLE\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.failRate").value(1.0))
-                .andExpect(jsonPath("$.data.failKind").value("NON_RETRYABLE"));
-        // 立即生效，不用重启
-        assertEquals(1.0, mockSmsProperties.getFailRate());
-        assertEquals(MockSmsFailKind.NON_RETRYABLE, mockSmsProperties.getFailKind());
+        // 配置变了（运行时是 Nacos 推下来的，这里直接改），接口返回的就是当前生效的那一份
+        mockSmsProperties.setDelayMs(10);
+        mockSmsProperties.setFailRate(1.0);
+        mockSmsProperties.setFailKind(MockSmsFailKind.NON_RETRYABLE);
         mockMvc.perform(get("/admin/mock-sms/config"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.delayMs").value(10));
+                .andExpect(jsonPath("$.data.delayMs").value(10))
+                .andExpect(jsonPath("$.data.failRate").value(1.0))
+                .andExpect(jsonPath("$.data.failKind").value("NON_RETRYABLE"));
 
-        // 参数不合法：失败率不能大于 1
-        mockMvc.perform(put("/admin/mock-sms/config")
+        // 修改走 Nacos 配置中心（notify-sender.yaml 的 notify.channel.mock-sms），PUT 接口已经删掉：调了返回错误，配置不会变。
+        // 「失败率不能大于 1」这条校验还在，挪到了配置绑定的时候，见 DynamicConfigTest
+        int status = mockMvc.perform(put("/admin/mock-sms/config")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"delayMs\": 10, \"failRate\": 1.5, \"failKind\": \"RETRYABLE\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.msg").value("failRate 不能大于 1"));
+                .andReturn().getResponse().getStatus();
+
+        assertTrue(status >= 400, "修改接口已经删除，应该返回错误状态码，实际是 " + status);
+        assertEquals(10L, mockSmsProperties.getDelayMs(), "配置没有被改动");
+        assertEquals(1.0, mockSmsProperties.getFailRate(), "配置没有被改动");
+        assertEquals(MockSmsFailKind.NON_RETRYABLE, mockSmsProperties.getFailKind(), "配置没有被改动");
     }
 
     @Test

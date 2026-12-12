@@ -1,0 +1,43 @@
+# 发送服务（notify-sender）在 Nacos 配置中心里的配置：dataId 是文件名 notify-sender.yaml，分组 DEFAULT_GROUP。
+# docker compose 启动时的 nacos-config-init 会把它发布到 Nacos，只在这个配置还不存在时才发布。
+#
+# 这三项配置都是运行时可以改的：在 Nacos 控制台（http://localhost:18448）里编辑这个配置并发布，
+# 所有发送服务实例不用重启就会生效，几秒内陆续刷新。当前生效的值可以用三个 GET 接口查看：
+#   /admin/rate-limit/config、/admin/quiet-hours/config、/admin/mock-sms/config
+#
+# 规则：
+# 1. 没写的项用默认值，默认值和这里写的一样。例如只写 notify.rate-limit.enabled: false，其余各项不变
+# 2. rules 整个替换：发布后只有这里列出来的渠道限流。想取消某个渠道的限流，把它从 rules 里删掉；
+#    想让所有渠道都不限流，把 enabled 改成 false（把 rules 整节删掉不算，那等于用回默认的规则表）
+# 3. 值不合法（rate 小于 1、时间格式不对之类）时，这份配置不会生效，各个实例继续用上一份，并在日志里打一条错误。
+#    合法的范围和原来 PUT 接口的参数校验一致
+notify:
+  # 渠道限流：每个渠道一条规则，interval-ms 毫秒内最多调用渠道 rate 次。额度存在 Redis 里，多个实例共用一份
+  rate-limit:
+    enabled: true
+    # 被限流的消息隔多久重新投递。第 n 次被推迟后等 defer-delay-ms 的 2^(n-1) 倍，封顶 defer-max-ms；
+    # 实际再乘 1 ~ 2 倍的随机量，让同一批被推迟的消息错开回来
+    defer-delay-ms: 1000
+    defer-max-ms: 30000
+    rules:
+      EMAIL:
+        rate: 50
+        interval-ms: 1000
+      SMS:
+        rate: 20
+        interval-ms: 1000
+  # 夜间屏蔽：这段时间里的非紧急通知推迟到结束时间再发，紧急通知（模板的 urgent = 1）不受影响。
+  # 结束时间可以比开始时间早，22:00 到 08:00 表示跨过午夜的时段
+  quiet-hours:
+    enabled: true
+    start: "22:00"
+    end: "08:00"
+  channel:
+    # mock 短信渠道
+    mock-sms:
+      # 模拟供应商的处理耗时，单位毫秒
+      delay-ms: 50
+      # 失败率，0.0 ~ 1.0。调成 1 就是 100% 失败，用来演示「失败 → 重试 → 死信 → 补偿」
+      fail-rate: 0.0
+      # 失败时模拟哪种错误：RETRYABLE 系统繁忙，NON_RETRYABLE 号码异常
+      fail-kind: RETRYABLE

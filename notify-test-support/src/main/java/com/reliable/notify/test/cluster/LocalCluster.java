@@ -6,18 +6,21 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 测试用的「一套微服务」：在本机上把各个服务各起一个进程，连的是同一套 docker compose 中间件。
+ * 测试用的「一套微服务」：在本机上把各个服务各起一个进程，连的是同一套 docker compose 中间件（包括 Nacos）。
  *
  * 整个测试 JVM 共用一份（见 {@link #shared()}）：接入服务和发送服务启动一次之后一直开着，所有链路测试共用，
  * 不用每个测试类都重新等它们启动。定时服务和网关按需启动，用例结束时关掉。
  * 需要特殊配置的进程（打开故障注入开关的、第二个实例）用 {@link #startExtra} 另起，
  * 用例结束时会一起关掉，默认的那两个进程会被恢复成运行状态（见 {@link #restoreDefault()}）
+ *
+ * 每个进程启动时都把自己注册到 Nacos，和真实部署一样；别的服务按服务名在 Nacos 里找它。
+ * 进程停掉之后要由这里把它从 Nacos 上摘掉（见 {@link ServiceProcess#close()}）：不然 Nacos 最长要 15 秒左右才发现它已经没了，
+ * 这期间别的服务还会往这个地址发请求
  */
 public final class LocalCluster {
 
@@ -35,9 +38,7 @@ public final class LocalCluster {
 
     /**
      * 每种服务默认进程的端口，第一次用到这种服务时挑好，之后不变。
-     *
-     * 服务之间要互相调用（接入服务向发送服务取链路、发送服务向接入服务取消息体、定时服务调接入服务的发送接口），
-     * 对方的地址是写在每个进程的配置里的，所以对方还没启动就得先知道它会用哪个端口
+     * 服务之间是按服务名在 Nacos 里找对方地址的，不需要提前知道对方会用哪个端口；固定下来只是为了让同一种服务重启前后用的是同一个端口
      */
     private final Map<ServiceType, Integer> ports = new EnumMap<>(ServiceType.class);
 
@@ -198,20 +199,16 @@ public final class LocalCluster {
     }
 
     /**
-     * 启动一个进程，并把别的服务的默认地址告诉它。
-     * 端口在它监听之前被占走的情况很少见，碰到了就换一个端口重来（最多三次）
+     * 启动一个进程。端口在它监听之前被占走的情况很少见，碰到了就换一个端口重来（最多三次）
      *
-     * @param defaultProcess 这是不是这种服务的默认进程。是的话，它最后用的端口要记下来，别的进程按这个地址找它
+     * @param defaultProcess 这是不是这种服务的默认进程。是的话，它最后用的端口要记下来
      */
     private ServiceProcess startWithRetry(ServiceType type, int port, Map<String, String> overrides, boolean defaultProcess)
             throws IOException, InterruptedException {
-        Map<String, String> properties = new HashMap<>(peerAddresses(type));
-        // 调用方传了同名的配置时，以调用方的为准
-        properties.putAll(overrides);
         int sequence = sequences.computeIfAbsent(type, key -> new AtomicInteger()).incrementAndGet();
         for (int attempt = 1; ; attempt++) {
             try {
-                return ServiceProcess.start(type, port, logDirectory, properties, sequence);
+                return ServiceProcess.start(type, port, logDirectory, overrides, sequence);
             } catch (ServiceProcess.PortTakenException ex) {
                 if (attempt >= 3) {
                     throw ex;
@@ -222,20 +219,5 @@ public final class LocalCluster {
                 }
             }
         }
-    }
-
-    /**
-     * 别的服务的默认地址，作为配置项传给要启动的进程。
-     * 接入服务要知道发送服务在哪（链路查询），发送服务和定时服务要知道接入服务在哪（取消息体、提交通知），定时服务还要知道发送服务在哪（触发清理）
-     */
-    private Map<String, String> peerAddresses(ServiceType type) {
-        Map<String, String> properties = new HashMap<>();
-        if (type != ServiceType.API) {
-            properties.put("notify.clients.api-url", "http://127.0.0.1:" + portOf(ServiceType.API));
-        }
-        if (type != ServiceType.SENDER) {
-            properties.put("notify.clients.sender-url", "http://127.0.0.1:" + portOf(ServiceType.SENDER));
-        }
-        return properties;
     }
 }

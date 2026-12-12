@@ -154,37 +154,30 @@ class QuietHoursDeferTest extends IntegrationTestBase {
     }
 
     // ====================================
-    // 接口：运行时配置
+    // 接口：配置查询
     // ====================================
 
     @Test
     void testQuietHoursConfigApi() throws Exception {
+        // 配置变了（运行时是 Nacos 推下来的，这里直接改），接口返回的就是当前生效的那一份
+        quietHoursProperties.setStart(LocalTime.of(21, 30));
+        quietHoursProperties.setEnd(LocalTime.of(7, 0));
         mockMvc.perform(get("/admin/quiet-hours/config"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.enabled").value(true));
-
-        mockMvc.perform(put("/admin/quiet-hours/config")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"enabled\":true,\"start\":\"21:30\",\"end\":\"07:00\"}"))
-                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.enabled").value(true))
                 .andExpect(jsonPath("$.data.start").value("21:30:00"))
                 .andExpect(jsonPath("$.data.end").value("07:00:00"));
-        // 立即生效，不用重启
-        assertEquals(LocalTime.of(21, 30), quietHoursProperties.getStart());
-        assertEquals(LocalTime.of(7, 0), quietHoursProperties.getEnd());
 
-        // 开始和结束相同等于空时段，多半是写错了：返回 400
-        mockMvc.perform(put("/admin/quiet-hours/config")
+        // 修改走 Nacos 配置中心（notify-sender.yaml 的 notify.quiet-hours），PUT 接口已经删掉：调了返回错误，配置不会变。
+        // 「开始和结束不能相同」这条校验还在，挪到了配置绑定的时候，见 DynamicConfigTest
+        int status = mockMvc.perform(put("/admin/quiet-hours/config")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"enabled\":true,\"start\":\"08:00\",\"end\":\"08:00\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.msg").value("屏蔽时段的开始时间和结束时间不能相同"));
+                .andReturn().getResponse().getStatus();
 
-        // 缺少必填字段：返回 400
-        mockMvc.perform(put("/admin/quiet-hours/config")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"enabled\":true,\"start\":\"21:30\"}"))
-                .andExpect(status().isBadRequest());
+        assertTrue(status >= 400, "修改接口已经删除，应该返回错误状态码，实际是 " + status);
+        assertEquals(LocalTime.of(21, 30), quietHoursProperties.getStart(), "配置没有被改动");
+        assertEquals(LocalTime.of(7, 0), quietHoursProperties.getEnd(), "配置没有被改动");
     }
 
     // ====================================

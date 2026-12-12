@@ -69,6 +69,13 @@ public abstract class IntegrationTestBase {
         // 需要验证夜间屏蔽的用例在自己的 @SpringBootTest 里把它打开。
         // 不依赖这几项配置的服务读不到它们也没有影响
         registry.add("notify.quiet-hours.enabled", () -> "false");
+        // 测试进程里不连 Nacos：这些用例每个服务自己单独跑，服务之间调用用的 Feign 接口在用例里是 Mock 掉的，
+        // 不需要注册，也不需要从配置中心读配置（各配置项用 @TestPropertySource 直接给）。连本机 8848 的话，
+        // 没有 docker compose 的机器上每次启动上下文都要先等它超时。真的走 Nacos 的在 notify-e2e 的链路测试里
+        registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
+        registry.add("spring.cloud.nacos.config.enabled", () -> "false");
+        // 上面关掉了配置中心，Spring Cloud Alibaba 启动时会检查 spring.config.import 里有没有 nacos，这里把检查也关掉
+        registry.add("spring.cloud.nacos.config.import-check.enabled", () -> "false");
     }
 
     /**

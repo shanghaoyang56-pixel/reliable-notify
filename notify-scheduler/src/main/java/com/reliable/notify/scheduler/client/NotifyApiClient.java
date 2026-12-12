@@ -19,8 +19,10 @@ import java.util.List;
  *
  * 通知请求、本地消息表、模板都归接入服务，定时服务的数据库账号只有 patent_fee 的权限，
  * 所以生成提醒不是自己往通知相关的表里写，而是调用接入服务的发送接口，和业务方手工提交走的是同一个入口
+ *
+ * name 是对方在 Nacos 上注册的服务名（它的 spring.application.name）。不写 url：每次调用先到 Nacos 查这个服务当前的实例，挑一个连过去
  */
-@FeignClient(name = "notify-api", url = "${notify.clients.api-url}", configuration = RpcClientConfiguration.class)
+@FeignClient(name = "notify-api", configuration = RpcClientConfiguration.class)
 public interface NotifyApiClient {
 
     /**

@@ -3,7 +3,7 @@
 跑一组压测，然后对账。
 
 依赖：Python 3 标准库、JMeter（用环境变量 JMETER_HOME 指定安装目录，或者 jmeter 在 PATH 上）、
-docker compose 里的 MySQL（通过 docker exec 查询）、一个正在运行的应用实例。
+docker compose 里的 MySQL（通过 docker exec 查询）和 Nacos、一套正在运行的服务（网关、接入服务、发送服务）。
 
 用法示例：
     python jmeter/run.py --name async-email --template PATENT_FEE_DUE_EMAIL --threads 50 --duration 60
@@ -12,14 +12,23 @@ docker compose 里的 MySQL（通过 docker exec 查询）、一个正在运行�
 
 压测之前的准备：
     1. docker compose up -d
-    2. 启动应用时关掉夜间屏蔽和提醒任务；要压同步对照接口的话，再把对照接口打开：
-       mvn spring-boot:run "-Dspring-boot.run.arguments=--notify.quiet-hours.enabled=false --notify.remind.cron=- --notify.compare.sync-endpoint-enabled=true"
+    2. 启动服务（四个服务各开一个终端，入口是网关的 9100 端口）：
+         java -jar notify-gateway/target/notify-gateway-0.1.0-SNAPSHOT.jar
+         java -jar notify-api/target/notify-api-0.1.0-SNAPSHOT.jar
+         java -jar notify-sender/target/notify-sender-0.1.0-SNAPSHOT.jar --notify.quiet-hours.enabled=false
+       启动参数优先于 Nacos 上的配置，所以夜间屏蔽、提醒任务照原来那样用启动参数关掉；要压同步对照接口的话，
+       再给发送服务加上 --notify.compare.sync-endpoint-enabled=true
+    3. 发送服务只起一个实例。这个脚本是通过网关调配置接口来确认「配置已经生效」的，网关每次只把请求转给其中一个实例，
+       实例多了就确认不全
        注意不要在跑测试（mvn test -Dcompose=true）的同时压测，两边会用同一套环境。
 
 每组压测会做三件事：
     1. 用 JMeter 按 -J 传进去的参数压接口，得到接口的吞吐和延迟
     2. 等这一组提交的通知全部到终态
     3. 对账：受理了多少条、丢了多少、有没有哪条被发送超过一次，再从数据库算出端到端延迟
+
+压测期间临时改的配置（渠道限流、mock 短信的耗时）改的是 Nacos 上发送服务的配置（notify-sender.yaml），
+和在控制台里改是同一回事：改完 Nacos 推给发送服务，不用重启
 """
 import argparse
 import csv
@@ -27,17 +36,25 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import ExitStack, contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(HERE)
 RESULTS_DIR = os.path.join(HERE, "results")
 ASYNC_PATH = "/notify/send"
+
+# 发送服务在 Nacos 上的配置，和服务里的 spring.config.import 一致。Nacos 上还没有这份配置时，以仓库里的这个文件为准
+SENDER_CONFIG = "notify-sender.yaml"
+SENDER_CONFIG_FILE = os.path.join(ROOT_DIR, "docker", "nacos", "config", SENDER_CONFIG)
+NACOS_GROUP = "DEFAULT_GROUP"
 
 # 不走系统代理：压的是本机
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -75,6 +92,132 @@ def mailpit_accepted(base_url):
     return http("GET", base_url + "/api/v1/info")["RuntimeStats"]["SMTPAccepted"]
 
 
+# ---------------------------------------------------------------------------
+# 改发送服务的配置：在 Nacos 上发布，再等发送服务生效
+# ---------------------------------------------------------------------------
+
+
+def env_file_value(key, default):
+    """仓库根目录的 .env 里的一项。没有这个文件、或者里面没有这一项，就用默认值"""
+    try:
+        with open(os.path.join(ROOT_DIR, ".env"), encoding="utf-8") as env_file:
+            for line in env_file:
+                name, _, value = line.strip().partition("=")
+                if name == key and value:
+                    return value
+    except OSError:
+        pass
+    return default
+
+
+NACOS_BASE = "http://" + env_file_value("NACOS_ADDR", "127.0.0.1:8848") + "/nacos"
+
+
+def nacos_get_config(data_id):
+    """Nacos 上的一份配置的内容；这份配置还没发布过时返回 None"""
+    query = urllib.parse.urlencode({"dataId": data_id, "groupName": NACOS_GROUP})
+    try:
+        result = http("GET", NACOS_BASE + "/v3/client/cs/config?" + query)
+    except urllib.error.URLError as ex:
+        raise SystemExit("连不上 Nacos（" + NACOS_BASE + "），先 docker compose up -d。原因：" + str(ex))
+    return result["data"]["content"] if result.get("code") == 0 else None
+
+
+def nacos_publish_config(data_id, content):
+    """
+    发布一份配置，等 Nacos 能读回同样的内容才算发布完成（写入之后要过一小会儿才读得到）。
+
+    用的是 Nacos 的 v1 配置接口，理由见 docker/nacos/push-configs.sh
+    """
+    form = urllib.parse.urlencode({
+        "dataId": data_id, "group": NACOS_GROUP, "type": "yaml", "content": content}).encode("utf-8")
+    request = urllib.request.Request(NACOS_BASE + "/v1/cs/configs", data=form, method="POST",
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+    with OPENER.open(request, timeout=60) as response:
+        if response.read().decode("utf-8").strip() != "true":
+            raise SystemExit("Nacos 没有接受这份配置：" + data_id)
+    deadline = time.time() + 30
+    published = nacos_get_config(data_id)
+    while published is None or published.strip() != content.strip():
+        if time.time() > deadline:
+            raise SystemExit("发布了配置 " + data_id + "，30 秒后读回来的还是旧的内容")
+        time.sleep(0.2)
+        published = nacos_get_config(data_id)
+
+
+def set_yaml_scalar(text, dotted_key, value):
+    """
+    把一份 YAML 里某个键的值换掉，其余的行（包括注释）原样保留。dotted_key 例如 notify.rate-limit.enabled。
+
+    只认一层一层缩进写下来的写法（仓库里的默认配置就是这种），认不出花括号连写的
+    """
+    keys = dotted_key.split(".")
+    lines = text.split("\n")
+    start, parent_indent, found = 0, -1, -1
+    for key in keys:
+        found, child_indent = -1, None
+        index = start
+        while index < len(lines):
+            line = lines[index]
+            if not line.strip() or line.lstrip().startswith("#"):
+                index += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent <= parent_indent:
+                # 缩进回到了上一层，说明已经走出了上一层键的范围
+                break
+            if child_indent is None:
+                child_indent = indent
+            if indent == child_indent and re.match(re.escape(key) + r"\s*:", line.strip()):
+                found = index
+                break
+            index += 1
+        if found < 0:
+            raise SystemExit("发送服务的配置里找不到 " + dotted_key + "。Nacos 上的内容要是一层一层缩进写的，"
+                             "对照 " + SENDER_CONFIG_FILE + " 的写法")
+        start, parent_indent = found + 1, child_indent
+    lines[found] = " " * parent_indent + keys[-1] + ": " + yaml_scalar(value)
+    return "\n".join(lines)
+
+
+def yaml_scalar(value):
+    """一个布尔、数字或普通单词写成 YAML 里的样子"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def update_sender_config(changes):
+    """改 Nacos 上发送服务配置里的几项，再整份发布回去。没改到的项保持 Nacos 上现在的值"""
+    content = nacos_get_config(SENDER_CONFIG)
+    if content is None or not content.strip():
+        with open(SENDER_CONFIG_FILE, encoding="utf-8") as config_file:
+            content = config_file.read()
+    for dotted_key, value in changes.items():
+        content = set_yaml_scalar(content, dotted_key, value)
+    nacos_publish_config(SENDER_CONFIG, content)
+
+
+def effective_config(base):
+    """通过服务的接口读当前生效的渠道限流和 mock 短信配置"""
+    return {
+        "rate_limit": http("GET", base + "/admin/rate-limit/config")["data"],
+        "mock_sms": http("GET", base + "/admin/mock-sms/config")["data"],
+    }
+
+
+def await_effective(base, check, what):
+    """
+    等发送服务报告的配置满足 check。Nacos 把变更推给服务、服务刷新完要一点时间，
+    发布接口返回时不代表已经生效，不等着的话这一组压测的前几秒用的还是旧配置
+    """
+    deadline = time.time() + 60
+    while not check(effective_config(base)):
+        if time.time() > deadline:
+            raise SystemExit("在 Nacos 上改了配置，但发送服务 60 秒内没有生效：" + what)
+        time.sleep(0.5)
+
+
 @contextmanager
 def channel_limiter_off(base, saved):
     """
@@ -83,25 +226,39 @@ def channel_limiter_off(base, saved):
     必须等这一组的消息全部发完才能恢复。JMeter 一停就恢复的话，还在 outbox 里排队的消息会被重新打开的限流
     挡住，量出来的端到端延迟和排空时间就不是「不限流」的了
     """
-    http("PUT", base + "/admin/rate-limit/config", {"enabled": False, "rules": {}})
+    update_sender_config({"notify.rate-limit.enabled": False})
+    await_effective(base, lambda config: config["rate_limit"]["enabled"] is False, "关掉渠道限流")
     print("[prepare] 渠道限流已关掉，等这一组的消息全部发完之后恢复")
     try:
         yield
     finally:
-        http("PUT", base + "/admin/rate-limit/config", saved)
+        update_sender_config({"notify.rate-limit.enabled": bool(saved["enabled"])})
+        await_effective(base, lambda config: config["rate_limit"]["enabled"] == saved["enabled"], "恢复渠道限流")
         print("[prepare] 渠道限流已恢复")
 
 
 @contextmanager
 def mock_sms_delay(base, saved, delay_ms):
     """压测期间把 mock 短信渠道的处理耗时改成 delay_ms 毫秒，模拟「下游渠道变慢」，跑完恢复"""
-    http("PUT", base + "/admin/mock-sms/config", {"delayMs": delay_ms, "failRate": 0.0, "failKind": "RETRYABLE"})
+    changed = {"delayMs": delay_ms, "failRate": 0.0, "failKind": "RETRYABLE"}
+    apply_mock_sms(changed)
+    await_effective(base, lambda config: config["mock_sms"] == changed, "修改 mock 短信渠道的耗时")
     print("[prepare] mock 短信渠道的处理耗时已改成 " + str(delay_ms) + " 毫秒")
     try:
         yield
     finally:
-        http("PUT", base + "/admin/mock-sms/config", saved)
+        apply_mock_sms(saved)
+        await_effective(base, lambda config: config["mock_sms"] == saved, "恢复 mock 短信渠道的耗时")
         print("[prepare] mock 短信渠道的处理耗时已恢复")
+
+
+def apply_mock_sms(config):
+    """把一份 mock 短信配置（接口返回的格式）发布到 Nacos"""
+    update_sender_config({
+        "notify.channel.mock-sms.delay-ms": config["delayMs"],
+        "notify.channel.mock-sms.fail-rate": config["failRate"],
+        "notify.channel.mock-sms.fail-kind": config["failKind"],
+    })
 
 
 def warm_up(base, args, run_id, container):

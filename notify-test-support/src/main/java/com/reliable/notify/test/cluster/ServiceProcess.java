@@ -247,6 +247,7 @@ public final class ServiceProcess implements AutoCloseable {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         }
+        deregister();
     }
 
     /**
@@ -262,6 +263,25 @@ public final class ServiceProcess implements AutoCloseable {
             }
         } catch (InterruptedException ex) {
             process.destroyForcibly();
+            Thread.currentThread().interrupt();
+        }
+        deregister();
+    }
+
+    /**
+     * 进程停掉之后，把它在 Nacos 上的注册摘掉（原因见 {@link NacosServer#deregister}）。
+     * Windows 上停进程不会触发 Spring 的正常关闭流程，服务自己没机会注销
+     *
+     * 摘除失败不往上抛：这里多半是在清理现场，抛出去会把真正的失败原因盖住。但要说出来，
+     * Nacos 上留着一个已经不存在的实例，后面的用例会受影响
+     */
+    private void deregister() {
+        try {
+            NacosServer.get().deregister(type.serviceName(), port);
+        } catch (IllegalStateException ex) {
+            System.err.println("[local-cluster] 停掉 " + name() + "（端口 " + port + "）之后没能把它从 Nacos 上摘掉，"
+                    + "最长 15 秒内别的服务还会往这个地址发请求。原因：" + ex.getMessage());
+        } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         }
     }

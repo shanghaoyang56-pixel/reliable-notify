@@ -26,7 +26,7 @@ class ChannelRateLimiterTest {
     @BeforeEach
     void setUp() {
         // 默认配置：第 1 次等 1 秒，每再推迟一次翻一倍，涨到 30 秒为止
-        properties = new RateLimitProperties();
+        properties = RateLimitProperties.withDefaults();
         rateLimiter = new ChannelRateLimiter();
         ReflectionTestUtils.setField(rateLimiter, "properties", properties);
     }
@@ -104,6 +104,8 @@ class ChannelRateLimiterTest {
 
     @Test
     void testDescribeRule() {
+        // 新建出来的配置带的是默认规则表（短信每秒 20 条、邮件每秒 50 条）。先清空，看没有规则的渠道
+        properties.setRules(Map.of());
         assertNull(rateLimiter.describeRule(Channel.SMS), "没有配置规则的渠道");
 
         RateLimitProperties.Rule rule = new RateLimitProperties.Rule();

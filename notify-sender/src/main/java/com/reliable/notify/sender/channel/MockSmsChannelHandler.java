@@ -14,7 +14,7 @@ import com.reliable.notify.common.Channel;
 
 /**
  * mock 短信渠道：不接真实短信商，用一个会随机失败的处理器代替。
- * 延迟和失败率都可以在运行时通过 PUT /admin/mock-sms/config 调整，专门用来测重试和死信
+ * 延迟和失败率都可以在运行时调整（在 Nacos 配置中心里改 notify.channel.mock-sms，不用重启），专门用来测重试和死信
  */
 @Component
 @Slf4j

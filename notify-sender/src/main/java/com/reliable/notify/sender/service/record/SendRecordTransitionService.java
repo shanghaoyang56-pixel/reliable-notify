@@ -10,6 +10,7 @@ import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
 import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.sender.service.outbox.SendOutboxWriter;
 import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,6 +43,7 @@ import static com.reliable.notify.sender.service.record.SendRecordStatus.SUCCESS
  * 和改状态在同一个事务里；表归发送服务，所以这几步仍然是一个本地事务，不需要分布式事务
  */
 @Service
+@Slf4j
 public class SendRecordTransitionService {
 
     /**
@@ -179,8 +181,10 @@ public class SendRecordTransitionService {
         }
         // 推迟次数是 SQL 里自增出来的，这里用记录上的值加一算出「这是第几次」
         int times = record.getDeferCount() != null ? record.getDeferCount() + 1 : 1;
-        insertLog(record.getId(), record.getRequestId(), SENDING.name(), PENDING.name(),
-                "第 " + times + " 次推迟：" + reason + "，" + TIME.format(retryAt) + " 再重新投递");
+        String detail = "第 " + times + " 次推迟：" + reason + "，" + TIME.format(retryAt) + " 再重新投递";
+        insertLog(record.getId(), record.getRequestId(), SENDING.name(), PENDING.name(), detail);
+        // 同一件事也打到应用日志里。变更日志在库里，分不出是哪个实例处理的；应用日志是每个实例一份，能看得出
+        log.info("[defer][记录 {}，requestId: {}，{}]", record.getId(), record.getRequestId(), detail);
         // 和改状态在同一个事务里：状态退回去了，就一定有一条消息会把它重新带回来
         sendOutboxWriter.insert(payload.forRecord(record.getId()), retryAt);
     }

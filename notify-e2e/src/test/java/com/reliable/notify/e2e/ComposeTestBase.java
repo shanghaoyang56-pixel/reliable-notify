@@ -1,14 +1,18 @@
 package com.reliable.notify.e2e;
 
+import com.reliable.notify.common.Channel;
 import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.common.MockSmsFailKind;
 import com.reliable.notify.common.vo.MockSmsConfigVO;
 import com.reliable.notify.common.vo.NotifySendRespVO;
 import com.reliable.notify.common.vo.NotifyTraceRespVO;
 import com.reliable.notify.common.vo.OutboxTraceRespVO;
+import com.reliable.notify.common.vo.RateLimitConfigVO;
 import com.reliable.notify.common.vo.SendRecordTraceRespVO;
 import com.reliable.notify.test.EnvFile;
+import com.reliable.notify.test.RepoRoot;
 import com.reliable.notify.test.cluster.LocalCluster;
+import com.reliable.notify.test.cluster.NacosServer;
 import com.reliable.notify.test.cluster.ServiceProcess;
 import com.reliable.notify.test.cluster.ServiceType;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -20,11 +24,15 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestClient;
+import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,11 +47,14 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * compose 链路测试的公共基类。
  *
- * 应用连的是 docker compose 起的 MySQL、Redis、RocketMQ，用的是和平时启动完全一样的配置，所以测的就是真实的投递链路。
- * 和单体时不同的是：接入、发送、定时是三个独立的进程，由 {@link LocalCluster} 在本机另起（各自的端口、各自的数据库连接），
- * 测试只从外面调它们的接口、到 Mailpit 和数据库里对账，不碰任何服务的内部对象。
+ * 应用连的是 docker compose 起的 MySQL、Redis、RocketMQ、Nacos，用的是和平时启动完全一样的配置，所以测的就是真实的投递链路。
+ * 接入、发送、定时是三个独立的进程，由 {@link LocalCluster} 在本机另起（各自的端口、各自的数据库连接），
+ * 每个进程启动时都注册到 Nacos，互相之间按服务名找到对方。测试只从外面调它们的接口、到 Mailpit 和数据库里对账，不碰任何服务的内部对象
  *
  * 运行方式：先 docker compose up -d，再 mvn test -Dcompose=true
+ *
+ * 每个用例开始前，发送服务在 Nacos 上的配置会被恢复成 docker/nacos/config/notify-sender.yaml 里的默认值
+ * （上个用例改过的限流值、mock 短信失败率不能漏给下一个用例）。所以跑 compose 用例期间不要在 Nacos 控制台里留着手工改的值
  *
  * 跳过条件（@EnabledIfSystemProperty）写在每个具体的测试类上，不写在这里：
  * 基类上的条件对子类不生效，写在基类上的话，不带 -Dcompose=true 时这些用例照样会跑
@@ -79,6 +90,9 @@ public abstract class ComposeTestBase {
     private static final ParameterizedTypeReference<CommonResult<MockSmsConfigVO>> MOCK_SMS_CONFIG_RESPONSE =
             new ParameterizedTypeReference<>() {
             };
+    private static final ParameterizedTypeReference<CommonResult<RateLimitConfigVO>> RATE_LIMIT_CONFIG_RESPONSE =
+            new ParameterizedTypeReference<>() {
+            };
     private static final ParameterizedTypeReference<CommonResult<Map<String, Integer>>> SMS_COUNTS_RESPONSE =
             new ParameterizedTypeReference<>() {
             };
@@ -87,6 +101,26 @@ public abstract class ComposeTestBase {
      * 整个测试 JVM 共用的一套服务进程：接入服务和发送服务启动一次之后一直开着
      */
     protected static final LocalCluster cluster = LocalCluster.shared();
+
+    /**
+     * compose 里的 Nacos：服务都注册在它上面；发送服务的渠道限流、夜间屏蔽、mock 短信配置也从它读，运行时可以改
+     */
+    protected static final NacosServer nacos = NacosServer.get();
+
+    /**
+     * 发送服务在 Nacos 上的配置的 dataId，和服务里的 spring.config.import 一致
+     */
+    private static final String SENDER_CONFIG = "notify-sender.yaml";
+
+    /**
+     * 发布配置之后，Nacos 把变更推给各个实例、各个实例刷新完，最长等这么久
+     */
+    private static final Duration CONFIG_PROPAGATION_TIMEOUT = Duration.ofSeconds(60);
+
+    /**
+     * mock 短信渠道的默认配置，和 docker/nacos/config/notify-sender.yaml 里的一样
+     */
+    private static final MockSmsState DEFAULT_MOCK_SMS = new MockSmsState(50, 0.0, MockSmsFailKind.RETRYABLE);
 
     /**
      * 直接查 compose 里那个 MySQL。用的是 root 账号，只给测试准备数据和对账用，不代表服务可以跨表
@@ -140,6 +174,9 @@ public abstract class ComposeTestBase {
 
     @BeforeEach
     void prepareCluster() throws Exception {
+        // 0. Nacos 要在：服务之间按服务名找到对方、发送服务读配置，都靠它
+        assertTrue(nacos.isReachable(), "连不上 Nacos（" + EnvFile.get("NACOS_ADDR", "127.0.0.1:8848") + "）。"
+                + "compose 链路测试需要先 docker compose up -d，并且 docker-compose.yml 里要有 nacos 服务");
         // 1. 拓扑恢复成默认的样子：上一个用例停掉的、另起的进程都收拾干净
         cluster.restoreDefault();
         specialApi = null;
@@ -149,6 +186,10 @@ public abstract class ComposeTestBase {
             cluster.stop(ServiceType.API);
             specialApi = cluster.startExtra(ServiceType.API, apiOverrides());
         }
+        // 2. 发送服务的配置恢复成默认值。发布之后 Nacos 把它推给各个实例，这里等每一个在运行的实例报告的都是默认值
+        nacos.publishConfig(SENDER_CONFIG, defaultSenderConfig());
+        awaitMockSmsConfig(DEFAULT_MOCK_SMS);
+        awaitSmsRate(true, 20);
         awaitConsumersStarted();
         checkPreconditions();
         warmUpPipeline();
@@ -159,6 +200,13 @@ public abstract class ComposeTestBase {
     void cleanUp() throws Exception {
         try {
             db.deleteNotifications(requestIds);
+            // 把 Nacos 上的发送服务配置恢复成仓库里的原文件。用例里改配置的做法是读出来、改一项、再发布，发布回去的内容没有注释；
+            // 这里直接发布原文件，跑完之后在控制台里看到的还是带说明的那一份
+            String current = nacos.getConfig(SENDER_CONFIG);
+            String defaults = defaultSenderConfig();
+            if (current == null || !current.stripTrailing().equals(defaults.stripTrailing())) {
+                nacos.publishConfig(SENDER_CONFIG, defaults);
+            }
         } finally {
             // 断言失败也要把拓扑恢复回去，不然会影响下一个用例类
             cluster.restoreDefault();
@@ -170,9 +218,15 @@ public abstract class ComposeTestBase {
      * 等默认的那个发送服务把消费者启动起来。它在后台线程里启动，等它起来了再提交，避免消息比消费者先进 Topic
      */
     private void awaitConsumersStarted() throws IOException, InterruptedException {
-        ServiceProcess sender = cluster.require(ServiceType.SENDER);
+        awaitConsumerStarted(cluster.require(ServiceType.SENDER));
+    }
+
+    /**
+     * 等一个发送服务进程把消费者启动起来
+     */
+    protected void awaitConsumerStarted(ServiceProcess sender) throws IOException, InterruptedException {
         await(() -> logLinesOf(sender, CONSUMER_STARTED) >= 1, Duration.ofSeconds(30),
-                () -> "发送服务 30 秒内没有把消费者启动起来，检查 compose 里的 RocketMQ 是否正常。日志末尾：\n"
+                () -> "发送服务（端口 " + sender.port() + "）30 秒内没有把消费者启动起来，检查 compose 里的 RocketMQ 是否正常。日志末尾：\n"
                         + logTailOf(sender));
     }
 
@@ -330,22 +384,7 @@ public abstract class ComposeTestBase {
     }
 
     /**
-     * 修改 mock 短信渠道的配置，立即生效。每一个在运行的发送服务实例都要改：这个配置是各实例记在各自内存里的
-     */
-    protected void setMockSmsConfig(long delayMs, double failRate, MockSmsFailKind failKind) {
-        MockSmsConfigVO config = new MockSmsConfigVO();
-        config.setDelayMs(delayMs);
-        config.setFailRate(failRate);
-        config.setFailKind(failKind);
-        for (ServiceProcess sender : cluster.running(ServiceType.SENDER)) {
-            ResponseEntity<CommonResult<MockSmsConfigVO>> response = exchange(
-                    sender, HttpMethod.PUT, "/admin/mock-sms/config", config, MOCK_SMS_CONFIG_RESPONSE);
-            assertEquals(200, response.getStatusCode().value(), "修改 mock 短信配置失败：" + response.getBody());
-        }
-    }
-
-    /**
-     * 清空 mock 短信的发送计数，每一个在运行的发送服务实例都清
+     * 清空 mock 短信的发送计数，每一个在运行的发送服务实例都清。计数是各实例记在各自内存里的，所以只能逐个实例去清
      */
     protected void resetMockSmsCounts() {
         for (ServiceProcess sender : cluster.running(ServiceType.SENDER)) {
@@ -406,6 +445,144 @@ public abstract class ComposeTestBase {
      */
     protected SendRecordTraceRespVO record(String requestId, String receiver) {
         return record(api(), requestId, receiver);
+    }
+
+    // ====================================
+    // 改发送服务的配置
+    // ====================================
+
+    /**
+     * 修改 notify 这一节下面的内容
+     */
+    @FunctionalInterface
+    protected interface SenderConfigChange {
+
+        void apply(Map<String, Object> notifySection);
+    }
+
+    /**
+     * 修改 mock 短信渠道的配置：在 Nacos 上发布新配置，Nacos 再推给各个实例。返回时每一个在运行的发送服务实例都已经生效。
+     * 和单体时不一样：那时是逐个实例调它的 PUT 接口去改内存里的值，现在只改 Nacos 这一处
+     */
+    @SuppressWarnings("unchecked")
+    protected void setMockSmsConfig(long delayMs, double failRate, MockSmsFailKind failKind)
+            throws IOException, InterruptedException {
+        Map<String, Object> mockSms = new LinkedHashMap<>();
+        mockSms.put("delay-ms", delayMs);
+        mockSms.put("fail-rate", failRate);
+        mockSms.put("fail-kind", failKind.name());
+        updateSenderConfig(notify -> {
+            Map<String, Object> channel = (Map<String, Object>) notify.computeIfAbsent("channel", key -> new LinkedHashMap<String, Object>());
+            channel.put("mock-sms", mockSms);
+        });
+        awaitMockSmsConfig(new MockSmsState(delayMs, failRate, failKind));
+    }
+
+    /**
+     * 等每一个在运行的发送服务实例都报告这份 mock 短信配置。Nacos 把变更推给各个实例的时间不完全一样，要逐个确认
+     */
+    protected void awaitMockSmsConfig(MockSmsState expected) throws InterruptedException {
+        await(() -> cluster.running(ServiceType.SENDER).stream().allMatch(sender -> expected.equals(mockSmsConfigOf(sender))),
+                CONFIG_PROPAGATION_TIMEOUT,
+                () -> "发布配置后 " + CONFIG_PROPAGATION_TIMEOUT.toSeconds() + " 秒内没有全部生效，期望 " + expected
+                        + "，各个实例现在是：" + describeSenderConfigs());
+    }
+
+    /**
+     * 修改渠道限流：总开关和短信的速率，邮件保持每秒 50 条。返回时每一个在运行的发送服务实例都已经生效
+     */
+    protected void setRateLimit(boolean enabled, long smsRate) throws IOException, InterruptedException {
+        Map<String, Object> rules = new LinkedHashMap<>();
+        rules.put("EMAIL", rateRule(50));
+        rules.put("SMS", rateRule(smsRate));
+        Map<String, Object> rateLimit = new LinkedHashMap<>();
+        rateLimit.put("enabled", enabled);
+        rateLimit.put("rules", rules);
+        updateSenderConfig(notify -> notify.put("rate-limit", rateLimit));
+        awaitSmsRate(enabled, smsRate);
+    }
+
+    /**
+     * 等每一个在运行的发送服务实例上的限流开关和短信速率都是这两个值
+     */
+    protected void awaitSmsRate(boolean enabled, long smsRate) throws InterruptedException {
+        await(() -> cluster.running(ServiceType.SENDER).stream().allMatch(sender -> {
+            RateLimitConfigVO config = rateLimitConfigOf(sender);
+            RateLimitConfigVO.RuleVO sms = config.getRules() == null ? null : config.getRules().get(Channel.SMS);
+            return config.getEnabled() == enabled && sms != null && sms.getRate() == smsRate;
+        }), CONFIG_PROPAGATION_TIMEOUT,
+                () -> "发布配置后 " + CONFIG_PROPAGATION_TIMEOUT.toSeconds() + " 秒内没有全部生效，期望 enabled = " + enabled
+                        + "、短信 " + smsRate + " 条 / 秒，各个实例现在是：" + describeSenderConfigs());
+    }
+
+    /**
+     * 读出 Nacos 上发送服务当前的配置，改 notify 这一节，再整份发布回去。
+     * 没改到的各项保持 Nacos 上现在的值，做法和在控制台里编辑是同一回事
+     */
+    @SuppressWarnings("unchecked")
+    protected void updateSenderConfig(SenderConfigChange change) throws IOException, InterruptedException {
+        Map<String, Object> config = currentSenderConfig();
+        Map<String, Object> notify = (Map<String, Object>) config.computeIfAbsent("notify", key -> new LinkedHashMap<String, Object>());
+        change.apply(notify);
+        nacos.publishConfig(SENDER_CONFIG, new Yaml().dump(config));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> currentSenderConfig() throws IOException {
+        String content = nacos.getConfig(SENDER_CONFIG);
+        // Nacos 上还没有这份配置时（环境刚起来、灌默认配置的容器还没跑完），从仓库里的默认配置文件起步
+        if (content == null || content.isBlank()) {
+            content = defaultSenderConfig();
+        }
+        return new Yaml().load(content);
+    }
+
+    private static String defaultSenderConfig() throws IOException {
+        return Files.readString(RepoRoot.path("docker/nacos/config/notify-sender.yaml"), StandardCharsets.UTF_8);
+    }
+
+    private static Map<String, Object> rateRule(long rate) {
+        Map<String, Object> rule = new LinkedHashMap<>();
+        rule.put("rate", rate);
+        rule.put("interval-ms", 1000);
+        return rule;
+    }
+
+    private MockSmsState mockSmsConfigOf(ServiceProcess sender) {
+        ResponseEntity<CommonResult<MockSmsConfigVO>> response = exchange(
+                sender, HttpMethod.GET, "/admin/mock-sms/config", null, MOCK_SMS_CONFIG_RESPONSE);
+        assertEquals(200, response.getStatusCode().value(), "查询 mock 短信配置失败：" + response.getBody());
+        return MockSmsState.of(response.getBody().getData());
+    }
+
+    private RateLimitConfigVO rateLimitConfigOf(ServiceProcess sender) {
+        ResponseEntity<CommonResult<RateLimitConfigVO>> response = exchange(
+                sender, HttpMethod.GET, "/admin/rate-limit/config", null, RATE_LIMIT_CONFIG_RESPONSE);
+        assertEquals(200, response.getStatusCode().value(), "查询渠道限流配置失败：" + response.getBody());
+        return response.getBody().getData();
+    }
+
+    /**
+     * 各个发送服务实例当前报告的配置，放进断言信息里
+     */
+    private String describeSenderConfigs() {
+        StringBuilder text = new StringBuilder();
+        for (ServiceProcess sender : cluster.running(ServiceType.SENDER)) {
+            text.append("\n  端口 ").append(sender.port()).append("：mock 短信 ").append(mockSmsConfigOf(sender))
+                    .append("，限流 enabled = ").append(rateLimitConfigOf(sender).getEnabled())
+                    .append("，短信规则 ").append(rateLimitConfigOf(sender).getRules().get(Channel.SMS));
+        }
+        return text.toString();
+    }
+
+    /**
+     * 一份 mock 短信配置
+     */
+    protected record MockSmsState(long delayMs, double failRate, MockSmsFailKind failKind) {
+
+        static MockSmsState of(MockSmsConfigVO config) {
+            return new MockSmsState(config.getDelayMs(), config.getFailRate(), config.getFailKind());
+        }
     }
 
     // ====================================

@@ -37,6 +37,21 @@
             <artifactId>spring-cloud-starter-openfeign</artifactId>
         </dependency>
 
+        <!-- 注册中心：启动时把自己注册到 Nacos，调用别的服务时按服务名在那里找地址 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!--
+          客户端负载均衡：按服务名查到一组实例之后，从里面挑一个发请求。
+          openfeign 和 nacos-discovery 两个 starter 都不会把它带进来（见 target/runtime-classpath.txt），要自己声明；
+          缺了它，Feign 接口上不写 url 的客户端在创建时直接报「No Feign Client for loadBalancing defined」
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
         <!-- RocketMQ 客户端：转发器用 RocketMQTemplate 发消息 -->
         <dependency>
             <groupId>org.apache.rocketmq</groupId>

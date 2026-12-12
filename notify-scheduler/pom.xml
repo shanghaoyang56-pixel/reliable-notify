@@ -38,6 +38,17 @@
             <artifactId>spring-cloud-starter-openfeign</artifactId>
         </dependency>
 
+        <!-- 注册中心：启动时把自己注册到 Nacos，调用接入服务、发送服务时按服务名在那里找地址 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!-- 客户端负载均衡：说明见 notify-api 的 pom -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
         <!-- Redis：提醒扫描和过期数据清理的分布式锁。版本为什么锁 3.52.0 见父 POM 里 redisson.version 的注释 -->
         <dependency>
             <groupId>org.redisson</groupId>

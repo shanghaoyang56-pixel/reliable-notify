@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MockSmsChannelHandlerTest {
 
-    private final MockSmsProperties properties = new MockSmsProperties();
+    private final MockSmsProperties properties = MockSmsProperties.withDefaults();
     private final MockSmsChannelHandler handler = new MockSmsChannelHandler();
 
     @BeforeEach

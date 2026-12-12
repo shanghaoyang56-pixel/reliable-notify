@@ -1,16 +1,11 @@
 package com.reliable.notify.e2e.record;
 
-import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.common.vo.NotifyTraceRespVO;
 import com.reliable.notify.common.vo.SendRecordTraceRespVO;
 import com.reliable.notify.e2e.ComposeTestBase;
-import com.reliable.notify.test.cluster.ServiceType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
-import org.springframework.core.ParameterizedTypeReference;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.ResponseEntity;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -24,7 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 完整链路上的渠道限流。对应方案第 3 周的验收：拿不到令牌的消息不被当成失败，
- * 推迟之后照样发出去，不会因为「一直排不上」被送进死信队列
+ * 推迟之后照样发出去，不会因为「一直排不上」被送进死信队列。
+ *
+ * 限流值是在 Nacos 上改的（见 ComposeTestBase#setRateLimit），不再是调发送服务的 PUT 接口
  */
 @EnabledIfSystemProperty(named = "compose", matches = "true",
         disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
@@ -34,7 +31,6 @@ class RateLimitComposeTest extends ComposeTestBase {
      * 短信限流调成的值：每秒 5 条
      */
     private static final long SMS_RATE = 5;
-    private static final long RATE_INTERVAL_MS = 1000;
 
     @Test
     void testRateLimitedMessagesAreDeferredThenDelivered() throws Exception {
@@ -72,30 +68,14 @@ class RateLimitComposeTest extends ComposeTestBase {
             // 5. 对账：被推迟过的记录每条也只发了 1 次
             assertReconciled();
         } finally {
-            // 不管断言过不过，都把限流恢复成 application.yml 里的值
+            // 不管断言过不过，都把限流恢复成默认值
             setRateLimit(true, 20);
         }
     }
 
     @AfterEach
-    void restoreRateLimit() {
+    void restoreRateLimit() throws Exception {
         setRateLimit(true, 20);
-    }
-
-    /**
-     * 修改渠道限流配置：只改短信的速率，邮件保持 50 条 / 秒
-     */
-    private void setRateLimit(boolean enabled, long smsRate) {
-        Map<String, Object> body = new HashMap<>();
-        body.put("enabled", enabled);
-        body.put("rules", Map.of(
-                "EMAIL", Map.of("rate", 50, "intervalMs", RATE_INTERVAL_MS),
-                "SMS", Map.of("rate", smsRate, "intervalMs", RATE_INTERVAL_MS)));
-        ResponseEntity<CommonResult<Map<String, Object>>> response = exchange(
-                cluster.require(ServiceType.SENDER), HttpMethod.PUT, "/admin/rate-limit/config", body,
-                new ParameterizedTypeReference<CommonResult<Map<String, Object>>>() {
-                });
-        assertEquals(200, response.getStatusCode().value(), "修改渠道限流配置失败：" + response.getBody());
     }
 
     private boolean isSuccess(String requestId) {
