@@ -1,6 +1,5 @@
 package com.reliable.notify.sender.service.quiet;
 
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Component;
 
@@ -29,11 +28,11 @@ public class QuietHours {
     private Clock clock;
 
     /**
+     * @param urgent 这条通知的模板是不是紧急的。紧急的通知不受夜间屏蔽影响，例如验证码、安全告警
      * @return 为空表示现在可以发；否则返回应该推迟到的时间点
      */
-    public Optional<LocalDateTime> shouldDefer(NotifyTemplateDO template) {
-        // 紧急的通知不受夜间屏蔽影响，例如验证码、安全告警
-        if (!properties.isEnabled() || template == null || Boolean.TRUE.equals(template.getUrgent())) {
+    public Optional<LocalDateTime> shouldDefer(boolean urgent) {
+        if (!properties.isEnabled() || urgent) {
             return Optional.empty();
         }
         return deferUntil(LocalDateTime.now(clock));

@@ -1,6 +1,5 @@
 package com.reliable.notify.common.vo;
 
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 
@@ -33,17 +32,4 @@ public class SendRecordRespVO {
 
     @Schema(description = "最后更新时间")
     private LocalDateTime updatedAt;
-
-    public static SendRecordRespVO from(SendRecordDO record) {
-        SendRecordRespVO respVO = new SendRecordRespVO();
-        respVO.setId(record.getId());
-        respVO.setRequestId(record.getRequestId());
-        respVO.setChannel(record.getChannel());
-        respVO.setReceiver(record.getReceiver());
-        respVO.setStatus(record.getStatus());
-        respVO.setAttempts(record.getAttempts());
-        respVO.setFailReason(record.getFailReason());
-        respVO.setUpdatedAt(record.getUpdatedAt());
-        return respVO;
-    }
 }

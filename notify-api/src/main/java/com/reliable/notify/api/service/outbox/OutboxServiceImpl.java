@@ -1,8 +1,9 @@
 package com.reliable.notify.api.service.outbox;
 
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
+import com.reliable.notify.api.dal.dataobject.OutboxMessageDO;
+import com.reliable.notify.api.dal.mysql.OutboxMessageMapper;
 import com.reliable.notify.common.fault.FaultInjector;
+import com.reliable.notify.common.outbox.OutboxBackoff;
 import com.reliable.notify.common.fault.FaultPoint;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;

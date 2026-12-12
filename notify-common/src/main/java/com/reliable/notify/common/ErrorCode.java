@@ -15,6 +15,8 @@ public enum ErrorCode {
     BIZ_KEY_DUPLICATE(409, "重复的通知请求"),
     PATENT_NO_DUPLICATE(409, "专利号已存在"),
     STATE_CONFLICT(409, "记录的当前状态不允许这个操作"),
+    // 服务之间调用时对方不可用。业务码直接当 HTTP 状态码用，所以它是 503
+    UPSTREAM_UNAVAILABLE(503, "依赖的服务暂时不可用，请稍后重试"),
     INTERNAL_ERROR(500, "系统内部异常");
 
     private final int code;

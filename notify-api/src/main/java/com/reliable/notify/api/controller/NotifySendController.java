@@ -3,7 +3,7 @@ package com.reliable.notify.api.controller;
 import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.common.vo.NotifySendReqVO;
 import com.reliable.notify.common.vo.NotifySendRespVO;
-import com.reliable.notify.common.notify.NotifyService;
+import com.reliable.notify.api.service.notify.NotifyService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.annotation.Resource;

@@ -1,21 +1,24 @@
 package com.reliable.notify.sender.service.record;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.reliable.notify.test.IntegrationTestBase;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.reliable.notify.common.Channel;
+import com.reliable.notify.common.CommonResult;
+import com.reliable.notify.common.ErrorCode;
 import com.reliable.notify.common.MockSmsFailKind;
-import com.reliable.notify.sender.channel.MockSmsProperties;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
+import com.reliable.notify.common.ServiceException;
 import com.reliable.notify.common.mq.OutboxPayload;
+import com.reliable.notify.sender.Messages;
+import com.reliable.notify.sender.channel.MockSmsProperties;
+import com.reliable.notify.sender.client.NotifyApiClient;
+import com.reliable.notify.sender.dal.dataobject.SendOutboxMessageDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordLogDO;
+import com.reliable.notify.sender.dal.mysql.SendOutboxMessageMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.sender.service.ratelimit.RateLimitProperties;
+import com.reliable.notify.test.IntegrationTestBase;
 import jakarta.annotation.Resource;
 import jakarta.mail.MessagingException;
 import jakarta.mail.Session;
@@ -30,6 +33,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.mail.MailSendException;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.net.ConnectException;
 import java.time.LocalDateTime;
@@ -65,14 +69,13 @@ import static org.mockito.Mockito.when;
  *
  * 渠道处理器用真的（地址校验、mock 短信的失败率都会真的执行），只把邮件渠道最外层的 JavaMailSender 换成 Mock，
  * 所以这里不会真的去连 Mailpit
+ *
+ * 拆分后发送服务消费时用的数据都在消息体里（见 Messages），不再往 notify_request、notify_template 里插数据：
+ * 那两张表归接入服务，这个测试进程用的数据库账号也写不了。被推迟的消息写在发送服务自己的 send_outbox 里
  */
 @Tag("mysql")
-// 关掉后台任务（间隔调到 1 小时），NameServer 指向一个没人监听的端口：这里直接调用 consume，不经过 MQ
-@SpringBootTest(properties = {
-        "notify.outbox.scan-interval-ms=3600000",
-        "notify.send-record.stale-check-interval-ms=3600000",
-        "rocketmq.name-server=127.0.0.1:19876"
-})
+// NameServer 指向一个没人监听的端口：这里直接调用 consume，不经过 MQ
+@SpringBootTest(properties = "rocketmq.name-server=127.0.0.1:19876")
 class SendRecordConsumeTest extends IntegrationTestBase {
 
     private static final String EMAIL_TEMPLATE = "PATENT_FEE_DUE_EMAIL";
@@ -85,18 +88,22 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     @MockitoBean
     private JavaMailSender mailSender;
 
+    /**
+     * 到接入服务去补全消息体的那次调用。只有旧格式的消息才会用到，见「拆分之前提交的消息」那一组用例
+     */
+    @MockitoBean
+    private NotifyApiClient notifyApiClient;
+
     @Resource
     private SendRecordService sendRecordService;
     @Resource
     private SendRecordTransitionService transitionService;
     @Resource
-    private NotifyRequestMapper notifyRequestMapper;
-    @Resource
     private SendRecordMapper sendRecordMapper;
     @Resource
     private SendRecordLogMapper sendRecordLogMapper;
     @Resource
-    private OutboxMessageMapper outboxMessageMapper;
+    private SendOutboxMessageMapper sendOutboxMessageMapper;
     @Resource
     private MockSmsProperties mockSmsProperties;
     @Resource
@@ -116,10 +123,7 @@ class SendRecordConsumeTest extends IntegrationTestBase {
 
     @AfterEach
     void cleanTables() {
-        sendRecordLogMapper.delete(null);
-        sendRecordMapper.delete(null);
-        outboxMessageMapper.delete(null);
-        notifyRequestMapper.delete(null);
+        clearTables("send_record_log", "send_record", "send_outbox");
         // 把 mock 短信和渠道限流恢复成默认值，不影响后面的用例
         mockSmsProperties.setDelayMs(50);
         mockSmsProperties.setFailRate(0.0);
@@ -137,8 +141,7 @@ class SendRecordConsumeTest extends IntegrationTestBase {
 
     @Test
     void testDeliverTwiceSendsOnlyOnce() {
-        String requestId = insertRequest("EMAIL", EMAIL_TEMPLATE, List.of(RECEIVER));
-        OutboxPayload payload = new OutboxPayload(requestId, "patent-fee:1:2026-12-10");
+        OutboxPayload payload = Messages.email(newRequestId(), RECEIVER);
 
         sendRecordService.consume(payload);
         // 同一条消息被重复投递：可能是转发器重发，也可能是消费者确认之前重启
@@ -146,11 +149,11 @@ class SendRecordConsumeTest extends IntegrationTestBase {
 
         // 邮件只发了一封
         verify(mailSender, times(1)).send(any(MimeMessage.class));
-        SendRecordDO record = record(requestId, RECEIVER);
+        SendRecordDO record = record(payload.requestId(), RECEIVER);
         assertEquals("SUCCESS", record.getStatus());
         assertEquals(1, record.getAttempts());
-        // 发出去的内容是渲染过的。模板自带的文字和参数里的中文都必须是对的：
-        // 模板文字来自初始化脚本，脚本要是被按错误的字符集执行，这里就会是乱码
+        // 发出去的内容是渲染过的。模板文字来自初始化脚本（消息体里的模板快照是按脚本里的模板行造的），
+        // 脚本要是被按错误的字符集执行，这里就会是乱码
         assertTrue(record.getContent().startsWith("您好 张三"), record.getContent());
         assertTrue(record.getContent().contains("某种电池"));
         assertTrue(record.getContent().contains("2027-01-10"));
@@ -162,13 +165,13 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     @Test
     void testOnlyOneThreadCanClaimARecord() throws Exception {
         // 8 个线程同时想把同一条 PENDING 记录改成 SENDING，条件更新保证只有一个能成功
-        String requestId = insertRequest("EMAIL", EMAIL_TEMPLATE, List.of(RECEIVER));
+        String requestId = newRequestId();
         Long recordId = transitionService.createPendingRecord(requestId, "EMAIL", RECEIVER).getId();
         int threadCount = 8;
         CyclicBarrier barrier = new CyclicBarrier(threadCount);
         ExecutorService executor = Executors.newFixedThreadPool(threadCount);
         try {
-            List<Future<Integer>> futures = new java.util.ArrayList<>();
+            List<Future<Integer>> futures = new ArrayList<>();
             for (int i = 0; i < threadCount; i++) {
                 futures.add(executor.submit((Callable<Integer>) () -> {
                     barrier.await();
@@ -195,15 +198,14 @@ class SendRecordConsumeTest extends IntegrationTestBase {
 
     @Test
     void testRetryableFailureStaysPendingThenSucceedsAfterChannelRecovers() {
-        String requestId = insertRequest("EMAIL", EMAIL_TEMPLATE, List.of(RECEIVER));
-        OutboxPayload payload = new OutboxPayload(requestId, "patent-fee:1:2026-12-10");
+        OutboxPayload payload = Messages.email(newRequestId(), RECEIVER);
         // 模拟 Mailpit 宕机
         doThrow(mailpitDown()).when(mailSender).send(any(MimeMessage.class));
 
         // 抛异常 = 告诉 RocketMQ「稍后重新投递」
         assertThrows(RetryableSendException.class, () -> sendRecordService.consume(payload));
 
-        SendRecordDO record = record(requestId, RECEIVER);
+        SendRecordDO record = record(payload.requestId(), RECEIVER);
         assertEquals("PENDING", record.getStatus());
         assertEquals(1, record.getAttempts());
         assertTrue(record.getFailReason().contains("ConnectException"));
@@ -213,7 +215,7 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         doNothing().when(mailSender).send(any(MimeMessage.class));
         sendRecordService.consume(payload);
 
-        record = record(requestId, RECEIVER);
+        record = record(payload.requestId(), RECEIVER);
         assertEquals("SUCCESS", record.getStatus());
         assertEquals(2, record.getAttempts());
         assertEquals(List.of("PENDING", "SENDING", "PENDING", "SENDING", "SUCCESS"), toStatuses(record.getId()));
@@ -221,13 +223,13 @@ class SendRecordConsumeTest extends IntegrationTestBase {
 
     @Test
     void testInvalidAddressMarksFailedWithoutRetry() {
-        String requestId = insertRequest("EMAIL", EMAIL_TEMPLATE, List.of("not-an-email"));
+        OutboxPayload payload = Messages.email(newRequestId(), "not-an-email");
 
         // 不抛异常 = 确认消费，不浪费重试次数
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(requestId, "k")));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload));
 
         verify(mailSender, never()).send(any(MimeMessage.class));
-        SendRecordDO record = record(requestId, "not-an-email");
+        SendRecordDO record = record(payload.requestId(), "not-an-email");
         assertEquals("FAILED", record.getStatus());
         assertEquals(1, record.getAttempts());
         assertTrue(record.getFailReason().contains("邮箱地址不合法"));
@@ -237,23 +239,24 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     @Test
     void testOnlyTheFailingReceiverIsAffected() {
         // 一个请求两个接收人：一个地址不合法，一个正常。正常的照常发出，不合法的直接 FAILED
-        String requestId = insertRequest("EMAIL", EMAIL_TEMPLATE, List.of("ok@example.com", "not-an-email"));
+        OutboxPayload payload = Messages.email(newRequestId(), "ok@example.com", "not-an-email");
 
-        sendRecordService.consume(new OutboxPayload(requestId, "k"));
+        sendRecordService.consume(payload);
 
-        assertEquals("SUCCESS", record(requestId, "ok@example.com").getStatus());
-        assertEquals("FAILED", record(requestId, "not-an-email").getStatus());
+        assertEquals("SUCCESS", record(payload.requestId(), "ok@example.com").getStatus());
+        assertEquals("FAILED", record(payload.requestId(), "not-an-email").getStatus());
     }
 
     @Test
     void testMissingTemplateVariableMarksFailed() {
         // 模板里用到了 ${name}，请求里没有带
-        String requestId = insertRequest("EMAIL", EMAIL_TEMPLATE, List.of(RECEIVER), Map.of("patentName", "某种电池", "dueDate", "2027-01-10"));
+        OutboxPayload payload = Messages.email(newRequestId(), "it:missing-var", List.of(RECEIVER),
+                Messages.without(Messages.PARAMS, "name"));
 
-        sendRecordService.consume(new OutboxPayload(requestId, "k"));
+        sendRecordService.consume(payload);
 
         verify(mailSender, never()).send(any(MimeMessage.class));
-        SendRecordDO record = record(requestId, RECEIVER);
+        SendRecordDO record = record(payload.requestId(), RECEIVER);
         assertEquals("FAILED", record.getStatus());
         assertTrue(record.getFailReason().contains("模板变量缺失：name"));
     }
@@ -265,16 +268,57 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     @Test
     void testSmsChannel() {
         // mock 短信默认失败率是 0
-        String okRequestId = insertRequest("SMS", SMS_TEMPLATE, List.of("13800000000"));
-        sendRecordService.consume(new OutboxPayload(okRequestId, "k"));
-        assertEquals("SUCCESS", record(okRequestId, "13800000000").getStatus());
+        OutboxPayload ok = Messages.sms(newRequestId(), "13800000000");
+        sendRecordService.consume(ok);
+        assertEquals("SUCCESS", record(ok.requestId(), "13800000000").getStatus());
 
         // 手机号不合法：调用供应商之前就拦下来，标 FAILED
-        String badRequestId = insertRequest("SMS", SMS_TEMPLATE, List.of("12345"));
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(badRequestId, "k")));
-        SendRecordDO badRecord = record(badRequestId, "12345");
+        OutboxPayload bad = Messages.sms(newRequestId(), "12345");
+        assertDoesNotThrow(() -> sendRecordService.consume(bad));
+        SendRecordDO badRecord = record(bad.requestId(), "12345");
         assertEquals("FAILED", badRecord.getStatus());
         assertTrue(badRecord.getFailReason().contains("手机号不合法"));
+    }
+
+    // ====================================
+    // 拆分之前提交的消息：消息体里没有内容，要到接入服务去补全
+    // ====================================
+
+    @Test
+    void testOldFormatMessageIsCompletedByAskingTheApi() {
+        // 拆分之前提交的消息体只有 requestId 和 bizKey。升级那一刻还在 MQ 里的这类消息不能丢：
+        // 发送服务发现消息体不完整，就向接入服务取这个请求最初提交时的完整消息体
+        OutboxPayload complete = Messages.email(newRequestId(), RECEIVER);
+        when(notifyApiClient.payload(complete.requestId())).thenReturn(CommonResult.success(complete));
+
+        sendRecordService.consume(Messages.oldFormat(complete));
+
+        verify(notifyApiClient).payload(complete.requestId());
+        verify(mailSender, times(1)).send(any(MimeMessage.class));
+        assertEquals("SUCCESS", record(complete.requestId(), RECEIVER).getStatus());
+    }
+
+    @Test
+    void testOldFormatMessageIsDroppedWhenTheRequestNoLongerExists() {
+        // 接入服务说「没有这个请求」：重试也没有用，记错误日志后丢弃，不让它进死信队列
+        when(notifyApiClient.payload("gone")).thenReturn(CommonResult.error(404, "通知请求不存在：gone"));
+
+        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload("gone", "k")));
+
+        assertEquals(0L, sendRecordMapper.selectCount(null).longValue(), "什么都没发，也没留下记录");
+        verify(mailSender, never()).send(any(MimeMessage.class));
+    }
+
+    @Test
+    void testOldFormatMessageIsRetriedWhenTheApiIsDown() {
+        // 接入服务连不上：抛异常让 RocketMQ 稍后重新投递，不能当成「请求不存在」丢掉
+        when(notifyApiClient.payload("pending-old")).thenThrow(new ResourceAccessException("I/O error"));
+
+        ServiceException ex = assertThrows(ServiceException.class,
+                () -> sendRecordService.consume(new OutboxPayload("pending-old", "k")));
+
+        assertEquals(ErrorCode.UPSTREAM_UNAVAILABLE.getCode(), ex.getCode());
+        assertEquals(0L, sendRecordMapper.selectCount(null).longValue());
     }
 
     // ====================================
@@ -286,10 +330,10 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         String phone = "13800000011";
         List<String> requestIds = new ArrayList<>();
         for (int i = 0; i < 4; i++) {
-            String requestId = insertRequest("SMS", SMS_TEMPLATE, List.of(phone));
-            requestIds.add(requestId);
+            OutboxPayload payload = Messages.sms(newRequestId(), phone);
+            requestIds.add(payload.requestId());
             // 不抛异常 = 确认消费。被拦下是正常结果，不该让 RocketMQ 重试
-            assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(requestId, "k")));
+            assertDoesNotThrow(() -> sendRecordService.consume(payload));
         }
 
         // 前三条正常发出
@@ -306,9 +350,9 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         assertEquals(List.of("PENDING", "SENDING", "FILTERED"), toStatuses(filtered.getId()));
 
         // 别的手机号有自己的名额
-        String other = insertRequest("SMS", SMS_TEMPLATE, List.of("13800000012"));
-        sendRecordService.consume(new OutboxPayload(other, "k"));
-        assertEquals("SUCCESS", record(other, "13800000012").getStatus());
+        OutboxPayload other = Messages.sms(newRequestId(), "13800000012");
+        sendRecordService.consume(other);
+        assertEquals("SUCCESS", record(other.requestId(), "13800000012").getStatus());
     }
 
     @Test
@@ -318,18 +362,18 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         mockSmsProperties.setFailRate(1.0);
         mockSmsProperties.setFailKind(MockSmsFailKind.NON_RETRYABLE);
         for (int i = 0; i < 2; i++) {
-            String requestId = insertRequest("SMS", SMS_TEMPLATE, List.of(phone));
-            sendRecordService.consume(new OutboxPayload(requestId, "k"));
-            assertEquals("FAILED", record(requestId, phone).getStatus());
+            OutboxPayload payload = Messages.sms(newRequestId(), phone);
+            sendRecordService.consume(payload);
+            assertEquals("FAILED", record(payload.requestId(), phone).getStatus());
         }
 
         // 渠道恢复。前两条没有真正发到用户手上，不该占名额：接下来 3 条都成功，第 4 条才被拦
         mockSmsProperties.setFailRate(0.0);
         List<String> requestIds = new ArrayList<>();
         for (int i = 0; i < 4; i++) {
-            String requestId = insertRequest("SMS", SMS_TEMPLATE, List.of(phone));
-            requestIds.add(requestId);
-            sendRecordService.consume(new OutboxPayload(requestId, "k"));
+            OutboxPayload payload = Messages.sms(newRequestId(), phone);
+            requestIds.add(payload.requestId());
+            sendRecordService.consume(payload);
         }
         for (int i = 0; i < 3; i++) {
             assertEquals("SUCCESS", record(requestIds.get(i), phone).getStatus());
@@ -342,22 +386,21 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         // 同一条通知重试时走的还是同一段逻辑。失败的尝试如果占着名额不放，
         // 三条通知各失败一次就把名额用光了，重新投递时会被误判成「发得太频繁」
         List<String> phones = List.of("13800000021", "13800000022", "13800000023");
-        List<String> requestIds = new ArrayList<>();
+        List<OutboxPayload> payloads = new ArrayList<>();
         mockSmsProperties.setFailRate(1.0);
         mockSmsProperties.setFailKind(MockSmsFailKind.RETRYABLE);
         for (String phone : phones) {
-            String requestId = insertRequest("SMS", SMS_TEMPLATE, List.of(phone));
-            requestIds.add(requestId);
-            String id = requestId;
+            OutboxPayload payload = Messages.sms(newRequestId(), phone);
+            payloads.add(payload);
             // 抛异常 = 让 RocketMQ 稍后重新投递
-            assertThrows(RetryableSendException.class, () -> sendRecordService.consume(new OutboxPayload(id, "k")));
+            assertThrows(RetryableSendException.class, () -> sendRecordService.consume(payload));
         }
 
         // 渠道恢复，RocketMQ 把三条消息各重新投递一次：名额在失败时已经还回去了，三条都应该发出去
         mockSmsProperties.setFailRate(0.0);
         for (int i = 0; i < phones.size(); i++) {
-            sendRecordService.consume(new OutboxPayload(requestIds.get(i), "k"));
-            SendRecordDO record = record(requestIds.get(i), phones.get(i));
+            sendRecordService.consume(payloads.get(i));
+            SendRecordDO record = record(payloads.get(i).requestId(), phones.get(i));
             assertEquals("SUCCESS", record.getStatus(), "手机号 " + phones.get(i));
             assertEquals(2, record.getAttempts());
         }
@@ -371,48 +414,52 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     void testRateLimitedSmsIsDeferredInsteadOfFailed() {
         // 短信限流调成 1 条 / 分钟
         rateLimitProperties.setRules(Map.of(Channel.SMS, rule(1, 60_000)));
-        String first = insertRequest("SMS", SMS_TEMPLATE, List.of("13900000001"));
-        String second = insertRequest("SMS", SMS_TEMPLATE, List.of("13900000002"));
+        OutboxPayload first = Messages.sms(newRequestId(), "13900000001");
+        OutboxPayload second = Messages.sms(newRequestId(), "13900000002");
 
         // 第二条拿不到令牌，但不抛异常：被限流不是发送失败，不占 RocketMQ 的重试次数
         assertDoesNotThrow(() -> {
-            sendRecordService.consume(new OutboxPayload(first, "k"));
-            sendRecordService.consume(new OutboxPayload(second, "k"));
+            sendRecordService.consume(first);
+            sendRecordService.consume(second);
         });
 
-        assertEquals("SUCCESS", record(first, "13900000001").getStatus());
-        SendRecordDO deferred = record(second, "13900000002");
+        assertEquals("SUCCESS", record(first.requestId(), "13900000001").getStatus());
+        SendRecordDO deferred = record(second.requestId(), "13900000002");
         assertEquals("PENDING", deferred.getStatus(), "被限流的记录应该退回 PENDING");
         assertEquals(0, deferred.getAttempts(), "被限流的记录还没有调用过渠道");
         assertEquals(1, deferred.getDeferCount());
         assertTrue(deferred.getFailReason().contains("渠道限流"), deferred.getFailReason());
         assertEquals(List.of("PENDING", "SENDING", "PENDING"), toStatuses(deferred.getId()));
 
-        // 退回 PENDING 的同时写了一条 outbox 消息：只针对这一条记录，而且要过一会儿才会被转发器投递
-        OutboxMessageDO firstRetry = outboxOf(second);
+        // 退回 PENDING 的同时写了一条重新投递的消息（在发送服务自己的 send_outbox 表里），只针对这一条记录，而且要过一会儿才会被投递
+        SendOutboxMessageDO firstRetry = sendOutboxOf(second.requestId());
         assertEquals("NEW", firstRetry.getStatus());
-        assertTrue(firstRetry.getNextRetryAt().isAfter(LocalDateTime.now()), "这条 outbox 消息的投递时间应该在未来");
-        assertTrue(firstRetry.getPayload().contains("\"recordId\":" + deferred.getId()));
+        assertTrue(firstRetry.getNextRetryAt().isAfter(LocalDateTime.now()), "这条消息的投递时间应该在未来");
+        OutboxPayload redelivery = Messages.stored(firstRetry);
+        assertEquals(deferred.getId(), redelivery.recordId(), "只针对被推迟的那一条记录");
+        assertTrue(redelivery.isComplete(), "重新投递的消息带着这条通知的全部内容");
 
-        // 延迟消息被重新投递，令牌还没恢复：再次推迟。每次推迟都写一条新的 outbox 消息，
+        // 延迟消息被重新投递，令牌还没恢复：再次推迟。每次推迟都写一条新的消息，
         // 而且等得比上一次久（指数退避），不至于每过一两秒就回来抢一次令牌
-        sendRecordService.consume(new OutboxPayload(second, "k"));
-        assertEquals(2, record(second, "13900000002").getDeferCount());
-        assertEquals(0, record(second, "13900000002").getAttempts());
-        List<OutboxMessageDO> retries = outboxMessageMapper.selectList(
-                Wrappers.lambdaQuery(OutboxMessageDO.class)
-                        .eq(OutboxMessageDO::getRequestId, second)
-                        .orderByAsc(OutboxMessageDO::getId));
+        sendRecordService.consume(redelivery);
+        assertEquals(2, record(second.requestId(), "13900000002").getDeferCount());
+        assertEquals(0, record(second.requestId(), "13900000002").getAttempts());
+        List<SendOutboxMessageDO> retries = sendOutboxMessageMapper.selectList(
+                Wrappers.lambdaQuery(SendOutboxMessageDO.class)
+                        .eq(SendOutboxMessageDO::getRequestId, second.requestId())
+                        .orderByAsc(SendOutboxMessageDO::getId));
         assertEquals(2, retries.size());
-        // outbox 的投递时间只精确到秒：第一次等 1~2 秒、第二次等 2~4 秒，落在同一秒里是正常的，但不能更早
+        // 投递时间只精确到秒：第一次等 1~2 秒、第二次等 2~4 秒，落在同一秒里是正常的，但不能更早
         assertFalse(retries.get(1).getNextRetryAt().isBefore(retries.get(0).getNextRetryAt()),
                 "第二次推迟应该等得更久，至少不会更早。第一次：" + retries.get(0).getNextRetryAt()
                         + "，第二次：" + retries.get(1).getNextRetryAt());
     }
 
-    private OutboxMessageDO outboxOf(String requestId) {
-        return outboxMessageMapper.selectOne(
-                Wrappers.lambdaQuery(OutboxMessageDO.class).eq(OutboxMessageDO::getRequestId, requestId));
+    private SendOutboxMessageDO sendOutboxOf(String requestId) {
+        SendOutboxMessageDO outbox = sendOutboxMessageMapper.selectOne(
+                Wrappers.lambdaQuery(SendOutboxMessageDO.class).eq(SendOutboxMessageDO::getRequestId, requestId));
+        assertTrue(outbox != null, "找不到重新投递的消息：" + requestId);
+        return outbox;
     }
 
     @Test
@@ -421,18 +468,17 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         // 调用了 4 次渠道，但它是同一条发送记录，在频次去重里只能占 1 个名额。
         // 如果每投递一次就多算一次（4 次），这个手机号 3 条的额度就被一条短信用光了
         String phone = "13800000061";
-        String requestId = insertRequest("SMS", SMS_TEMPLATE, List.of(phone));
-        OutboxPayload payload = new OutboxPayload(requestId, "k");
+        OutboxPayload payload = Messages.sms(newRequestId(), phone);
 
         // 1. 被限流推迟 2 次：没有调用渠道，也不占名额
         rateLimitProperties.setRules(Map.of(Channel.SMS, rule(1, 60_000)));
-        String warmUp = insertRequest("SMS", SMS_TEMPLATE, List.of("13800000062"));
-        sendRecordService.consume(new OutboxPayload(warmUp, "k"));
-        assertEquals("SUCCESS", record(warmUp, "13800000062").getStatus());
+        OutboxPayload warmUp = Messages.sms(newRequestId(), "13800000062");
+        sendRecordService.consume(warmUp);
+        assertEquals("SUCCESS", record(warmUp.requestId(), "13800000062").getStatus());
         for (int i = 1; i <= 2; i++) {
             sendRecordService.consume(payload);
-            assertEquals("PENDING", record(requestId, phone).getStatus(), "第 " + i + " 次被推迟");
-            assertEquals(0, record(requestId, phone).getAttempts());
+            assertEquals("PENDING", record(payload.requestId(), phone).getStatus(), "第 " + i + " 次被推迟");
+            assertEquals(0, record(payload.requestId(), phone).getAttempts());
             assertEquals(Set.of(), countedIdsOf(phone), "被推迟的这一次没有调用渠道，不该占名额");
         }
 
@@ -442,14 +488,14 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         mockSmsProperties.setFailKind(MockSmsFailKind.RETRYABLE);
         for (int i = 1; i <= 3; i++) {
             assertThrows(RetryableSendException.class, () -> sendRecordService.consume(payload));
-            assertEquals(i, record(requestId, phone).getAttempts());
+            assertEquals(i, record(payload.requestId(), phone).getAttempts());
             assertEquals(Set.of(), countedIdsOf(phone), "失败的通知没有发出去，名额还回去了");
         }
 
         // 3. 渠道恢复，第 4 次投递成功：占 1 个名额，而不是 4 个
         mockSmsProperties.setFailRate(0.0);
         sendRecordService.consume(payload);
-        SendRecordDO record = record(requestId, phone);
+        SendRecordDO record = record(payload.requestId(), phone);
         assertEquals("SUCCESS", record.getStatus());
         assertEquals(4, record.getAttempts());
         assertEquals(Set.of(String.valueOf(record.getId())), countedIdsOf(phone), "重试了 3 次，名额只占 1 个");
@@ -457,9 +503,9 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         // 4. 额度没有被重试用光：这个手机号还能再收到 2 条别的短信，第 3 条才被拦
         List<String> others = new ArrayList<>();
         for (int i = 1; i <= 3; i++) {
-            String other = insertRequest("SMS", SMS_TEMPLATE, List.of(phone));
-            others.add(other);
-            sendRecordService.consume(new OutboxPayload(other, "k"));
+            OutboxPayload other = Messages.sms(newRequestId(), phone);
+            others.add(other.requestId());
+            sendRecordService.consume(other);
         }
         assertEquals("SUCCESS", record(others.get(0), phone).getStatus());
         assertEquals("SUCCESS", record(others.get(1), phone).getStatus());
@@ -469,6 +515,10 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     // ====================================
     // 辅助方法
     // ====================================
+
+    private static String newRequestId() {
+        return UUID.randomUUID().toString().replace("-", "");
+    }
 
     private static RateLimitProperties.Rule rule(long rate, long intervalMs) {
         RateLimitProperties.Rule rule = new RateLimitProperties.Rule();
@@ -483,23 +533,6 @@ class SendRecordConsumeTest extends IntegrationTestBase {
     private Set<String> countedIdsOf(String phone) {
         return new HashSet<>(redissonClient.<String>getScoredSortedSet(
                 "notify:dedup:" + SMS_TEMPLATE + ":" + phone, StringCodec.INSTANCE).readAll());
-    }
-
-    private String insertRequest(String channel, String templateCode, List<String> receivers) {
-        return insertRequest(channel, templateCode, receivers, Map.of("name", "张三", "patentName", "某种电池", "dueDate", "2027-01-10"));
-    }
-
-    private String insertRequest(String channel, String templateCode, List<String> receivers, Map<String, Object> params) {
-        String requestId = UUID.randomUUID().toString().replace("-", "");
-        NotifyRequestDO request = new NotifyRequestDO();
-        request.setRequestId(requestId);
-        request.setBizKey("it:" + requestId);
-        request.setTemplateCode(templateCode);
-        request.setChannel(channel);
-        request.setReceivers(toJson(receivers));
-        request.setParams(toJson(params));
-        notifyRequestMapper.insert(request);
-        return requestId;
     }
 
     private SendRecordDO record(String requestId, String receiver) {
@@ -524,18 +557,10 @@ class SendRecordConsumeTest extends IntegrationTestBase {
      * Mailpit 停掉时 Spring Mail 抛出的异常结构
      */
     private static MailSendException mailpitDown() {
-        MessagingException messagingException = new MessagingException("Could not connect to SMTP host: 127.0.0.1, port: 1025");
+        MessagingException messagingException = new MessagingException("Could not connect to SMTP host: 127.0.0.1, port 1025");
         messagingException.setNextException(new ConnectException("Connection refused"));
         Map<Object, Exception> failedMessages = new HashMap<>();
         failedMessages.put(new Object(), messagingException);
         return new MailSendException(failedMessages);
-    }
-
-    private String toJson(Object value) {
-        try {
-            return objectMapper.writeValueAsString(value);
-        } catch (Exception ex) {
-            throw new IllegalStateException(ex);
-        }
     }
 }

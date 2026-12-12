@@ -26,14 +26,13 @@
         </dependency>
 
         <!--
-          数据访问：MyBatis-Plus 的 Spring Boot 3 专用 starter。
-          现在数据访问层（DO 和 Mapper）整个放在这个模块里，因为单体里发送服务、定时服务都直接读写接入服务的表。
-          下一阶段「数据所有权」会把它们按归属拆回各个服务，到时候这个模块里不再有数据访问
+          服务之间调用（OpenFeign）共用的错误翻译要用到 Feign 的接口，见 rpc 包。
+          标成 optional：真正发起调用的服务自己再引入 spring-cloud-starter-openfeign，这个模块不把它带给别的服务
         -->
         <dependency>
-            <groupId>com.baomidou</groupId>
-            <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
-            <version>${mybatis-plus.version}</version>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-openfeign</artifactId>
+            <optional>true</optional>
         </dependency>
 
         <!-- Swagger：接口文档。DTO 上的 @Schema 注解也来自它 -->

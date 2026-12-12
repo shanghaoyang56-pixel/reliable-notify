@@ -23,9 +23,10 @@ public class AdminRecordController {
 
     @PostMapping("/{id}/retry")
     @Operation(summary = "人工补偿一条 DEAD 记录",
-            description = "把 DEAD 的发送记录重置为 PENDING，并重新写入 outbox，走和正常消息一样的投递链路再发一次。"
+            description = "把 DEAD 的发送记录重置为 PENDING，并往发送服务自己的本地消息表写一条重新投递的消息，"
+                    + "走和正常消息一样的投递链路再发一次。这条通知的内容要向接入服务取，接入服务不可用时返回 503。"
                     + "记录的 ID 从 GET /notify/{requestId}/trace 里拿")
     public CommonResult<SendRecordRespVO> retry(@PathVariable("id") Long id) {
-        return success(SendRecordRespVO.from(sendRecordService.retryDeadRecord(id)));
+        return success(SendRecordResponses.from(sendRecordService.retryDeadRecord(id)));
     }
 }

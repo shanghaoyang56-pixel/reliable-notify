@@ -1,8 +1,8 @@
 package com.reliable.notify.api.service.outbox;
 
 import com.reliable.notify.test.IntegrationTestBase;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
+import com.reliable.notify.api.dal.dataobject.OutboxMessageDO;
+import com.reliable.notify.api.dal.mysql.OutboxMessageMapper;
 import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
@@ -86,7 +86,7 @@ class OutboxRelayIsolationTest extends IntegrationTestBase {
 
     @AfterEach
     void cleanTables() {
-        outboxMessageMapper.delete(null);
+        clearTables("outbox_message");
     }
 
     // ====================================

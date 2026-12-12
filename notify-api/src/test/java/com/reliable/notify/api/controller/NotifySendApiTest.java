@@ -4,10 +4,10 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jayway.jsonpath.JsonPath;
 import com.reliable.notify.test.IntegrationTestBase;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
+import com.reliable.notify.api.dal.dataobject.NotifyRequestDO;
+import com.reliable.notify.api.dal.dataobject.OutboxMessageDO;
+import com.reliable.notify.api.dal.mysql.NotifyRequestMapper;
+import com.reliable.notify.api.dal.mysql.OutboxMessageMapper;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
@@ -53,8 +53,7 @@ class NotifySendApiTest extends IntegrationTestBase {
     @AfterEach
     void cleanTables() {
         // 每个用例结束后清空业务表，用例之间互不影响（模板表是初始化数据，保留）
-        notifyRequestMapper.delete(null);
-        outboxMessageMapper.delete(null);
+        clearTables("notify_request", "outbox_message");
     }
 
     @Test

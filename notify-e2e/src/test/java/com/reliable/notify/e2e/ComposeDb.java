@@ -133,6 +133,8 @@ public final class ComposeDb {
         jdbc.update("DELETE FROM send_record WHERE request_id IN (" + placeholders + ")", args);
         jdbc.update("DELETE FROM notify_request WHERE request_id IN (" + placeholders + ")", args);
         jdbc.update("DELETE FROM outbox_message WHERE request_id IN (" + placeholders + ")", args);
+        // 发送服务自己写的延迟投递消息（被推迟、人工补偿、超时重发时写的）
+        jdbc.update("DELETE FROM send_outbox WHERE request_id IN (" + placeholders + ")", args);
     }
 
     // ====================================

@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * 它能跑说明不了「别人克隆仓库、docker compose up 之后的库也能跑」。
  * Testcontainers 每次都从这两个脚本新建库，所以在这里验证的就是全新环境
  *
- * 放在跨服务的测试模块里：表分属三个服务，这张表归谁不是哪一个服务自己的测试该管的事。
+ * 放在跨服务的测试模块里：表分属三个服务，这些表建得对不对不是哪一个服务自己的测试该管的事。
  * 这里不启动任何服务，直接用 root 账号查库
  */
 @Tag("mysql")
@@ -28,7 +28,7 @@ class SchemaScriptTest {
     void testEveryTableTheCodeUsesIsCreated() {
         // 顺序是 MySQL 按表名排序的结果
         List<String> expected = List.of("notify_request", "notify_template", "outbox_message",
-                "patent_fee", "send_record", "send_record_log");
+                "patent_fee", "send_outbox", "send_record", "send_record_log");
         assertEquals(expected, queryStrings(
                 "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME"));
     }
@@ -81,6 +81,30 @@ class SchemaScriptTest {
     }
 
     @Test
+    void testDeferredRedeliveryTableIsInTheInitScript() {
+        // 拆分后才有的表：发送服务自己的本地消息表。只在本地库上建了、忘了写进脚本的话，这里会第一个失败
+        assertEquals(List.of("id", "request_id", "topic", "payload", "status", "retry_count", "next_retry_at",
+                "created_at", "updated_at"), queryStrings(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+                        + " AND TABLE_NAME = 'send_outbox' ORDER BY ORDINAL_POSITION"));
+        assertEquals("status,next_retry_at", queryString(
+                "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS"
+                        + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'send_outbox'"
+                        + " AND INDEX_NAME = 'idx_status_next_retry'"));
+        assertEquals("request_id", queryString(
+                "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS"
+                        + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'send_outbox'"
+                        + " AND INDEX_NAME = 'idx_request_id'"));
+    }
+
+    @Test
+    void testServiceAccountsAreCreatedByTheInitScript() {
+        // 三个业务服务各自的账号都在。应用连库用的就是它们（application.yml 里配的），少了哪个对应的服务就连不上库
+        assertEquals(List.of("notify_api", "notify_scheduler", "notify_sender"), queryStrings(
+                "SELECT user FROM mysql.user WHERE user LIKE 'notify\\_%' ORDER BY user"));
+    }
+
+    @Test
     void testChineseInCommentsIsNotGarbled() {
         // 脚本是 UTF-8 的，镜像里的 mysql 客户端默认按 latin1 读。脚本开头不写 SET NAMES utf8mb4 的话，
         // 注释和模板里的中文都会被错误转码后存进库
@@ -89,6 +113,9 @@ class SchemaScriptTest {
                 columnComment("send_record", "defer_count"));
         assertEquals("是否紧急：0 否，1 是。紧急的通知不受夜间屏蔽影响",
                 columnComment("notify_template", "urgent"));
+        assertEquals("发送服务的本地消息表：被推迟的、人工补偿的、超时重发的消息", queryString(
+                "SELECT TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
+                        + " AND TABLE_NAME = 'send_outbox'"));
         assertEquals("专利年费记录（演示用的业务数据）", queryString(
                 "SELECT TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
                         + " AND TABLE_NAME = 'patent_fee'"));

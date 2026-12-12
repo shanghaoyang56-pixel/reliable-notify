@@ -25,6 +25,19 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- 数据访问：MyBatis-Plus 的 Spring Boot 3 专用 starter -->
+        <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+            <version>${mybatis-plus.version}</version>
+        </dependency>
+
+        <!-- 调用别的服务（OpenFeign）：提醒通过接入服务的发送接口提交，清理时通知各个服务删自己的表 -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-openfeign</artifactId>
+        </dependency>
+
         <!-- Redis：提醒扫描和过期数据清理的分布式锁。版本为什么锁 3.52.0 见父 POM 里 redisson.version 的注释 -->
         <dependency>
             <groupId>org.redisson</groupId>

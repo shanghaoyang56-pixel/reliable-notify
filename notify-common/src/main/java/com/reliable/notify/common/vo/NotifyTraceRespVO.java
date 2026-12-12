@@ -32,8 +32,12 @@ public class NotifyTraceRespVO {
     @Schema(description = "提交时间")
     private LocalDateTime createdAt;
 
-    @Schema(description = "对应的 outbox 消息。正常提交有一条，人工补偿、SENDING 超时重发会再多出几条")
+    @Schema(description = "接入服务写的 outbox 消息。提交时有一条；MQ 或数据库出故障、消息被重新投递时可以看到它的重试次数")
     private List<OutboxTraceRespVO> outbox;
+
+    @Schema(description = "发送服务写的延迟投递消息：被渠道限流或夜间屏蔽推迟、人工补偿、SENDING 超时重发时各写一条。"
+            + "单体时它们和上面那些在同一张表里，拆分后发送服务只能写自己的表")
+    private List<OutboxTraceRespVO> sendOutbox;
 
     @Schema(description = "每个接收人一条的发送记录，带完整的状态变更历史")
     private List<SendRecordTraceRespVO> records;

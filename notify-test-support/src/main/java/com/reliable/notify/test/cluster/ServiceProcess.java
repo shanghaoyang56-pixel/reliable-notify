@@ -16,14 +16,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * 测试另起的一个服务进程。
  *
  * 和平时用 java -jar 启动一个服务是一回事：自己的 JVM、自己的端口、自己的数据库连接，所以测出来的是多个进程一起跑的行为
- * （一个进程被杀掉不影响别的、同一个消费组的多个实例怎么分消息，等等）。
+ * （一个进程被杀掉不影响别的、同一个消费组多个实例怎么分消息，等等）。
  *
  * 类路径就是这个服务自己的：模块的 target/classes，加上 Maven 给它解析出来的运行时依赖（和打成的 jar 里是同一套），
  * 所以它不会看见别的服务才有的依赖，和真实部署是一回事。
@@ -45,32 +44,34 @@ public final class ServiceProcess implements AutoCloseable {
     private final ServiceType type;
     private final Process process;
     private final Path logFile;
-    private volatile int port = -1;
+    private final int port;
 
-    private ServiceProcess(ServiceType type, Process process, Path logFile) {
+    private ServiceProcess(ServiceType type, Process process, Path logFile, int port) {
         this.type = type;
         this.process = process;
         this.logFile = logFile;
+        this.port = port;
     }
 
     /**
      * 另起一个服务进程，等它启动完成（端口已经在监听）之后才返回
      *
+     * @param port      让它监听的端口，由调用方事先挑好（见 {@link TestPorts}）：别的进程要在它启动之前就知道它的地址
      * @param logDir    日志写到哪个目录
      * @param overrides 要覆盖的配置，key 不带前面的「--」
      * @param sequence  同一种服务这次是第几个进程，只用来给日志文件起名
+     * @throws PortTakenException 端口在它监听之前被别的程序占走了。调用方换一个端口重试就行
      */
-    static ServiceProcess start(ServiceType type, Path logDir, Map<String, String> overrides, int sequence)
+    static ServiceProcess start(ServiceType type, int port, Path logDir, Map<String, String> overrides, int sequence)
             throws IOException, InterruptedException {
         String maxHeap = System.getProperty("notify.test.childHeap", "288m");
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        // 堆上限压得比较小：一台开发机上要同时开好几个服务进程，还有测试 JVM 自己。真跑不动的话用 maxHeap 参数调大
+        // 堆上限压得比较小：一台开发机上要同时开好几个服务进程，还有测试 JVM 自己。真跑不动的话用 notify.test.childHeap 调大
         List<String> command = new ArrayList<>(List.of(javaBin,
                 "-Xms64m", "-Xmx" + maxHeap, "-XX:MaxDirectMemorySize=64m", "-XX:ReservedCodeCacheSize=96m", "-Xss1m",
                 "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
                 "-cp", classpathOf(type), type.mainClass(),
-                // 端口交给操作系统分配：监听的那一刻才定下来，不会和别的程序撞。测试从日志里把端口号读回来
-                "--server.port=0"));
+                "--server.port=" + port));
         Map<String, String> properties = new HashMap<>(testFriendlyProperties());
         // 调用方传了同名的配置时，以调用方的为准
         properties.putAll(overrides);
@@ -85,7 +86,7 @@ public final class ServiceProcess implements AutoCloseable {
         // 子进程的日志写到文件：出问题时能回头看，又不会和测试自己的日志混在一起
         builder.redirectOutput(logFile.toFile());
 
-        ServiceProcess app = new ServiceProcess(type, builder.start(), logFile);
+        ServiceProcess app = new ServiceProcess(type, builder.start(), logFile, port);
         try {
             app.awaitStarted();
             return app;
@@ -109,15 +110,11 @@ public final class ServiceProcess implements AutoCloseable {
     }
 
     /**
-     * 这个服务的运行时类路径，见类上的说明。
-     *
-     * Maven 构建每个服务模块时会把它的依赖写进 target/runtime-classpath.txt（配置见父 POM 里的 maven-dependency-plugin），
-     * 这里再加上模块自己的 target/classes
+     * 这个服务的类路径，见类上的说明
      */
     static String classpathOf(ServiceType type) {
-        String module = type.moduleDirectory();
-        Path classes = RepoRoot.path(module + "/target/classes");
-        Path classpathFile = RepoRoot.path(module + "/target/runtime-classpath.txt");
+        Path classes = RepoRoot.path(type.moduleDirectory() + "/target/classes");
+        Path classpathFile = RepoRoot.path(type.moduleDirectory() + "/target/runtime-classpath.txt");
         if (!Files.isDirectory(classes) || !Files.isRegularFile(classpathFile)) {
             throw new IllegalStateException("找不到 " + classes + " 或 " + classpathFile + "。"
                     + "链路测试要在仓库根目录运行（mvn test -Dcompose=true），让各个服务模块先编译、生成类路径；"
@@ -132,18 +129,25 @@ public final class ServiceProcess implements AutoCloseable {
 
     private void awaitStarted() throws IOException, InterruptedException {
         long deadline = System.nanoTime() + START_TIMEOUT.toNanos();
-        while (port < 0) {
+        while (true) {
             if (!process.isAlive()) {
+                String tail = logTail();
+                if (tail.contains("was already in use")) {
+                    throw new PortTakenException(port, tail);
+                }
                 throw new IllegalStateException(name() + " 进程启动过程中就退出了，退出码 " + process.exitValue()
-                        + "。日志：" + logFile + "，末尾：\n" + logTail());
+                        + "。日志：" + logFile + "，末尾：\n" + tail);
             }
             if (System.nanoTime() > deadline) {
                 throw new IllegalStateException(name() + " 进程 " + START_TIMEOUT.toSeconds() + " 秒内没有启动完成。日志："
                         + logFile + "，末尾：\n" + logTail());
             }
-            Matcher matcher = STARTED.matcher(readLog());
+            java.util.regex.Matcher matcher = STARTED.matcher(readLog());
             if (matcher.find()) {
-                port = Integer.parseInt(matcher.group(1));
+                int actual = Integer.parseInt(matcher.group(1));
+                if (actual != port) {
+                    throw new IllegalStateException(name() + " 进程监听的端口是 " + actual + "，不是指定的 " + port);
+                }
                 return;
             }
             Thread.sleep(200);
@@ -155,17 +159,14 @@ public final class ServiceProcess implements AutoCloseable {
     }
 
     /**
-     * @throws IllegalStateException 进程还没有启动完成
+     * 它监听的端口
      */
     public int port() {
-        if (port < 0) {
-            throw new IllegalStateException(name() + " 进程还没有启动完成");
-        }
         return port;
     }
 
     public String baseUri() {
-        return "http://127.0.0.1:" + port();
+        return "http://127.0.0.1:" + port;
     }
 
     /**
@@ -262,6 +263,16 @@ public final class ServiceProcess implements AutoCloseable {
         } catch (InterruptedException ex) {
             process.destroyForcibly();
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 端口在进程监听之前被别的程序占走了。调用方换一个端口重试就行
+     */
+    static final class PortTakenException extends IllegalStateException {
+
+        PortTakenException(int port, String logTail) {
+            super("端口 " + port + " 在进程监听之前被别的程序占走了，换一个端口重试即可。进程日志末尾：\n" + logTail);
         }
     }
 }

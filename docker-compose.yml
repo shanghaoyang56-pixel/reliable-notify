@@ -19,8 +19,6 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: notify
-      MYSQL_USER: notify
-      MYSQL_PASSWORD: notify
       TZ: Asia/Shanghai
     # 镜像默认时区是 UTC，会比北京时间慢 8 小时。outbox 的重试时间用的是 MySQL 的 NOW()，所以在服务端把时区调对
     command:
@@ -31,9 +29,11 @@ services:
       - "${MYSQL_PORT:-3306}:3306"
     volumes:
       - mysql-data:/var/lib/mysql
-      # 数据卷是空的时候（第一次启动），MySQL 会按文件名顺序自动执行这两个脚本：建表、灌初始模板
+      # 数据卷是空的时候（第一次启动），MySQL 会按文件名顺序自动执行这三个脚本：建表、灌初始模板、建各个服务的账号。
+      # 这里不设 MYSQL_USER：三个业务服务各有自己的账号（只对自己名下的表有权限），由 03_accounts.sql 来建
       - ./sql/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - ./sql/02_init_data.sql:/docker-entrypoint-initdb.d/02_init_data.sql:ro
+      - ./sql/03_accounts.sql:/docker-entrypoint-initdb.d/03_accounts.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
       interval: 5s

@@ -1,5 +1,9 @@
 package com.reliable.notify.scheduler.service.cleanup;
 
+import com.reliable.notify.common.CommonResult;
+import com.reliable.notify.common.rpc.RetentionCleanupRequest;
+import com.reliable.notify.scheduler.client.NotifyApiClient;
+import com.reliable.notify.scheduler.client.NotifySenderClient;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -9,23 +13,28 @@ import org.springframework.stereotype.Service;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
- * 过期数据的清理：删掉保留期之外的 outbox 消息和状态变更日志。定时触发见 RetentionCleanupJob
+ * 过期数据的清理：到点之后通知接入服务和发送服务，各自删掉自己名下过期的数据。定时触发见 RetentionCleanupJob
  *
  * 删什么、留什么：
- * - outbox_message：只删已经投递成功（SENT）、并且在保留期之外的。还没投递的（NEW）一条都不碰，它们还在等着被投递
- * - send_record_log：删保留期之外的
+ * - 接入服务的 outbox_message：只删已经投递成功（SENT）、并且在保留期之外的。还没投递的（NEW）一条都不碰
+ * - 发送服务的 send_outbox：同上
+ * - 发送服务的 send_record_log：删保留期之外的
  * - send_record：不删。每条通知的最终状态在这里，查链路时主体还得在，只是很老的记录查不到逐次的状态变更了
  *
- * 为什么分批删：一张表里积压了几百万行过期数据时，一条 DELETE 删完就是一个大事务，undo log 很大、锁持有的时间很长，
- * 主从延迟也会被拉大。这里每批 1000 条、一批一个短事务，批与批之间停顿一下，给正常的读写留出空隙。
- * 代价是一轮清理要跑得久一些，所以它不能占用其他定时任务共用的那个调度线程，见 RetentionCleanupJob
+ * 为什么是「通知」而不是自己删：表的归属不因为清理而改变。拆分前这些表和定时任务在同一个库、同一个账号下；
+ * 拆分后每个服务只能读写自己的表，「不准碰别人的表」由数据库强制执行（见 sql/03_accounts.sql），定时服务也一样
  *
- * 多实例：和定时提醒一样用 Redisson 锁，同一时刻只有一个实例在清理。锁不是为了正确性：
- * 每一批都是先查出这一批的 id、再按 id 删，两个实例同时删同一批时，后删的那个删到 0 行，不会出错。
- * 所以 Redis 不可用时照常清理，不因为这个让过期数据一直留着
+ * 删除是异步的：这里调用的是两个服务的内部接口，它们收到就把删除交给自己的线程、立刻返回。
+ * 清理一轮可能要几分钟，让定时服务的调度线程等着不合适
+ *
+ * 多实例：和定时提醒一样用 Redisson 锁，同一时刻只有一个实例在触发。就算 Redis 不可用、没加上锁也不会出错：
+ * 同一轮被触发两次，各个服务那边的删除是按 id 进行的，重复执行没有副作用
  */
 @Slf4j
 @Service
@@ -36,14 +45,19 @@ public class RetentionCleanupServiceImpl implements RetentionCleanupService {
      */
     private static final String LOCK_KEY = "notify:cleanup:retention";
 
-    @Resource
-    private RetentionBatchDeleter retentionBatchDeleter;
+    private static final String API = "接入服务";
+    private static final String SENDER = "发送服务";
+
     @Resource
     private RetentionProperties properties;
     @Resource
     private RedissonClient redissonClient;
     @Resource
     private Clock clock;
+    @Resource
+    private NotifyApiClient notifyApiClient;
+    @Resource
+    private NotifySenderClient notifySenderClient;
 
     @Override
     public RetentionCleanupResult cleanup() {
@@ -58,23 +72,24 @@ public class RetentionCleanupServiceImpl implements RetentionCleanupService {
         RLock lock = redissonClient.getLock(LOCK_KEY);
         LockOutcome lockOutcome = tryLock(lock);
         if (lockOutcome == LockOutcome.HELD_BY_OTHER) {
-            log.info("[cleanup][别的实例正在清理，本轮跳过]");
+            log.info("[cleanup][别的实例正在触发清理，本轮跳过]");
             return RetentionCleanupResult.skipped(cutoff);
         }
         try {
-            // 2. 先清 outbox，再清日志
-            BatchRun outbox = deleteInBatches(batchSize, maxBatches, batchIntervalMs,
-                    size -> retentionBatchDeleter.deleteSentOutboxBefore(cutoff, size));
-            BatchRun logs = deleteInBatches(batchSize, maxBatches, batchIntervalMs,
-                    size -> retentionBatchDeleter.deleteLogsBefore(cutoff, size));
+            // 2. 通知各个服务清理自己名下的表。参数在这里算好传过去，保留多久只在这一个地方配
+            RetentionCleanupRequest request = new RetentionCleanupRequest(cutoff, batchSize, maxBatches, batchIntervalMs);
+            List<String> triggered = new ArrayList<>();
+            List<String> unavailable = new ArrayList<>();
+            trigger(API, () -> notifyApiClient.triggerCleanup(request), triggered, unavailable);
+            trigger(SENDER, () -> notifySenderClient.triggerCleanup(request), triggered, unavailable);
 
-            RetentionCleanupResult result = new RetentionCleanupResult(cutoff, lockOutcome == LockOutcome.ACQUIRED,
-                    false, outbox.deleted(), outbox.batches(), logs.deleted(), logs.batches());
-            if (outbox.deleted() + logs.deleted() > 0) {
-                log.info("[cleanup][清理完成：截止时间 {} 之前的数据，outbox 删了 {} 条（{} 批），日志删了 {} 条（{} 批）]",
-                        cutoff, outbox.deleted(), outbox.batches(), logs.deleted(), logs.batches());
+            if (!unavailable.isEmpty()) {
+                log.warn("[cleanup][截止时间 {} 之前的清理已触发：{}；没联系上：{}，它们名下的过期数据留到下一轮]",
+                        cutoff, triggered, unavailable);
+            } else {
+                log.info("[cleanup][截止时间 {} 之前的清理已触发：{}，删除在各自的线程里进行]", cutoff, triggered);
             }
-            return result;
+            return new RetentionCleanupResult(cutoff, lockOutcome == LockOutcome.ACQUIRED, false, triggered, unavailable);
         } finally {
             if (lockOutcome == LockOutcome.ACQUIRED) {
                 unlock(lock);
@@ -83,51 +98,39 @@ public class RetentionCleanupServiceImpl implements RetentionCleanupService {
     }
 
     /**
-     * 一批一批地删，直到某一批没删满（说明过期的都删完了），或者已经删到 maxBatches 批。没删完的留到下一轮
+     * 通知一个服务清理一轮。它不可用时记下来，不中断对另一个服务的通知
      */
-    private BatchRun deleteInBatches(int batchSize, int maxBatches, long batchIntervalMs, BatchDeletion deletion) {
-        int deleted = 0;
-        int batches = 0;
-        while (batches < maxBatches) {
-            int deletedThisBatch = deletion.delete(batchSize);
-            if (deletedThisBatch == 0) {
-                // 没有可删的了
-                break;
-            }
-            deleted += deletedThisBatch;
-            batches++;
-            if (deletedThisBatch < batchSize) {
-                // 最后一批没删满，过期的已经删完，不用再多查一次
-                break;
-            }
-            pauseBetweenBatches(batchIntervalMs);
-        }
-        return new BatchRun(deleted, batches);
-    }
-
-    private void pauseBetweenBatches(long batchIntervalMs) {
-        if (batchIntervalMs <= 0) {
-            return;
-        }
+    private void trigger(String service, Supplier<CommonResult<Boolean>> call, List<String> triggered,
+                         List<String> unavailable) {
         try {
-            Thread.sleep(batchIntervalMs);
-        } catch (InterruptedException ex) {
-            // 应用要关了：停在这里，上面 finally 里会把锁释放掉。已经删掉的批次都提交了，剩下的下一轮接着删
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("清理被中断", ex);
+            CommonResult<Boolean> result = call.get();
+            boolean accepted = result != null && (result.getCode() == null || result.getCode() == 0);
+            if (accepted) {
+                triggered.add(service);
+                if (Boolean.FALSE.equals(result.getData())) {
+                    log.info("[trigger][{} 上一轮清理还没跑完，这一次没有重复触发]", service);
+                }
+            } else {
+                unavailable.add(service);
+                log.warn("[trigger][{} 没有接下这一轮清理：{}]", service, result);
+            }
+        } catch (Exception ex) {
+            // 连不上、超时。它们名下的过期数据这一轮没清，留到下一轮
+            unavailable.add(service);
+            log.warn("[trigger][通知 {} 清理时对方不可用，留到下一轮。原因: {}]", service, ex.toString());
         }
     }
 
     private LockOutcome tryLock(RLock lock) {
         try {
-            // 和定时提醒一样：等待时间传 0，抢不到立刻返回；不传持有时间，由 Redisson 的看门狗自动续期，
-            // 清理得再久锁也不会中途过期；进程挂掉之后看门狗跟着没了，锁会在超时后自动释放
+            // 和定时提醒一样：等待时间传 0，抢不到立刻返回；不传持有时间，由 Redisson 的看门狗自动续期；
+            // 进程挂掉之后看门狗跟着没了，锁会在超时后自动释放
             return lock.tryLock(0, TimeUnit.SECONDS) ? LockOutcome.ACQUIRED : LockOutcome.HELD_BY_OTHER;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("抢锁时被中断", ex);
         } catch (RedisException ex) {
-            log.warn("[tryLock][Redis 不可用，这一轮不加锁清理。原因: {}]", ex.toString());
+            log.warn("[tryLock][Redis 不可用，这一轮不加锁触发。原因: {}]", ex.toString());
             return LockOutcome.REDIS_UNAVAILABLE;
         }
     }
@@ -143,35 +146,20 @@ public class RetentionCleanupServiceImpl implements RetentionCleanupService {
         }
     }
 
-    /**
-     * 删一批数据，返回删了多少条
-     */
-    @FunctionalInterface
-    private interface BatchDeletion {
-
-        int delete(int batchSize);
-    }
-
-    /**
-     * 一张表这一轮的清理结果
-     */
-    private record BatchRun(int deleted, int batches) {
-    }
-
     private enum LockOutcome {
 
         /**
-         * 抢到了，清理结束后要释放
+         * 抢到了，触发结束后要释放
          */
         ACQUIRED,
 
         /**
-         * 锁在别的实例手里，这一轮不清理
+         * 锁在别的实例手里，这一轮不触发
          */
         HELD_BY_OTHER,
 
         /**
-         * Redis 不可用，没法加锁。照常清理：删除是按 id 进行的，重复执行不会出错
+         * Redis 不可用，没法加锁。照常触发：各个服务那边的删除重复执行不会出错
          */
         REDIS_UNAVAILABLE
     }

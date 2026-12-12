@@ -2,7 +2,6 @@ package com.reliable.notify.sender.service;
 
 import com.reliable.notify.test.IntegrationTestBase;
 import com.reliable.notify.common.Channel;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
 import com.reliable.notify.sender.service.dedup.DedupTicket;
 import com.reliable.notify.sender.service.dedup.FrequencyDeduper;
 import com.reliable.notify.sender.service.ratelimit.ChannelRateLimiter;
@@ -184,7 +183,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
         try {
             // Redis 卡住不响应：限流放行，频次去重也放行。不能因为它们自己出故障让通知发不出去
             assertTrue(rateLimiter.tryAcquire(Channel.SMS), "Redis 不可用的时候限流应该放行");
-            DedupTicket ticket = frequencyDeduper.reserve(smsTemplate(), "13800000000", 1L);
+            DedupTicket ticket = frequencyDeduper.reserve(smsTemplate().getCode(), smsTemplate().getDedupRule(), "13800000000", 1L);
             assertTrue(ticket.allowed(), "Redis 不可用的时候频次去重应该放行");
             // 没占到名额的票，归还时不应该再抛异常
             assertDoesNotThrow(ticket::release);
@@ -207,13 +206,13 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
 
     @Test
     void testDedupBlocksAfterMaxCount() {
-        NotifyTemplateDO template = smsTemplate();
+        Template template = smsTemplate();
         String phone = "13800000001";
 
         for (long recordId = 101; recordId <= 103; recordId++) {
             assertTrue(reserve(template, phone, recordId), "第 " + (recordId - 100) + " 条应该放行");
         }
-        DedupTicket blocked = frequencyDeduper.reserve(template, phone, 104L);
+        DedupTicket blocked = frequencyDeduper.reserve(template.getCode(), template.getDedupRule(), phone, 104L);
         assertFalse(blocked.allowed(), "第 4 条应该被拦下");
         assertTrue(blocked.reason().contains("最多发 " + SMS_MAX_COUNT + " 条"), blocked.reason());
 
@@ -235,7 +234,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     @Test
     void testDedupWindowSlidesInsteadOfFlipping() {
         // 规则：10 分钟内最多 3 条
-        NotifyTemplateDO template = templateWithRule(10, 3);
+        Template template = templateWithRule(10, 3);
         String phone = "13800000008";
 
         // 0 分、5 分、5 分 01 秒各发一条，10 分钟内的 3 个名额用完
@@ -273,7 +272,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
         // 以任何一条被放行的发送为终点、往前数 T 分钟，这段里被放行的都不会超过 N 条。
         // 固定窗口做不到这一点：上一个窗口的末尾发满 N 条、下一个窗口的开头再发满 N 条，两分钟内就是 2N 条。
         // 发送时间用固定种子产生，每次跑的序列都一样
-        NotifyTemplateDO template = templateWithRule(10, 3);
+        Template template = templateWithRule(10, 3);
         String phone = "13800000009";
         long windowMillis = 10 * 60_000L;
         Random random = new Random(20261210L);
@@ -313,7 +312,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     @Test
     void testDedupCountsTheSameRecordOnlyOnce() {
         // 同一条发送记录重试、被重新投递多少次，在这个窗口里都只占一个名额
-        NotifyTemplateDO template = templateWithRule(10, 3);
+        Template template = templateWithRule(10, 3);
         String phone = "13800000003";
 
         assertTrue(reserve(template, phone, 301L));
@@ -338,7 +337,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     void testDedupCountsTheSameRecordOnceEvenIfTheFirstSendNeverCameBack() {
         // 发送途中消费者崩溃：名额没人归还。超时任务重置之后这条记录被重新投递，
         // 再来占名额时不能又占一个，不然一条通知会吃掉两个名额
-        NotifyTemplateDO template = templateWithRule(10, 3);
+        Template template = templateWithRule(10, 3);
         String phone = "13800000004";
 
         assertTrue(reserve(template, phone, 401L));
@@ -356,10 +355,10 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
 
     @Test
     void testDedupReleasesSlotAndReleaseIsIdempotent() {
-        NotifyTemplateDO template = templateWithRule(10, 3);
+        Template template = templateWithRule(10, 3);
         String phone = "13800000005";
 
-        DedupTicket ticket = frequencyDeduper.reserve(template, phone, 501L);
+        DedupTicket ticket = frequencyDeduper.reserve(template.getCode(), template.getDedupRule(), phone, 501L);
         assertEquals(Set.of("501"), countedIds(phone));
 
         // 发送失败，归还名额
@@ -375,9 +374,9 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
 
     @Test
     void testDedupReleaseDoesNotResurrectExpiredCollection() {
-        NotifyTemplateDO template = templateWithRule(10, 3);
+        Template template = templateWithRule(10, 3);
         String phone = "13800000006";
-        DedupTicket ticket = frequencyDeduper.reserve(template, phone, 601L);
+        DedupTicket ticket = frequencyDeduper.reserve(template.getCode(), template.getDedupRule(), phone, 601L);
 
         // 窗口早就过了。这时再归还不应该把集合重新建出来：一个没有过期时间的集合会一直留在 Redis 里
         clock.advance(Duration.ofMinutes(30));
@@ -396,7 +395,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     void testDedupIsAtomicUnderConcurrency() throws Exception {
         // 20 个线程同时给同一个手机号下 20 条不同的发送记录占名额：恰好只有 3 条能占到。
         // 「数窗口内的名额」和「加入集合」如果不是在同一段脚本里，两个线程会同时看到「还没到上限」然后都放行
-        NotifyTemplateDO template = smsTemplate();
+        Template template = smsTemplate();
         String phone = "13800000007";
         int threadCount = 20;
         CyclicBarrier barrier = new CyclicBarrier(threadCount);
@@ -407,7 +406,7 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
                 long id = recordId;
                 futures.add(executor.submit((Callable<Boolean>) () -> {
                     barrier.await();
-                    return frequencyDeduper.reserve(template, phone, id).allowed();
+                    return frequencyDeduper.reserve(template.getCode(), template.getDedupRule(), phone, id).allowed();
                 }));
             }
             int allowed = 0;
@@ -426,15 +425,15 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
     @Test
     void testDedupIgnoresMissingOrInvalidRule() {
         // 邮件模板没有配规则：不去重
-        NotifyTemplateDO email = new NotifyTemplateDO();
+        Template email = new Template();
         email.setCode("PATENT_FEE_DUE_EMAIL");
-        DedupTicket pass = frequencyDeduper.reserve(email, "zhangsan@example.com", 1L);
+        DedupTicket pass = frequencyDeduper.reserve(email.getCode(), email.getDedupRule(), "zhangsan@example.com", 1L);
         assertTrue(pass.allowed());
         // 没占到名额的票，归还时什么都不做
         assertDoesNotThrow(pass::release);
 
         // 规则写坏了：宁可多发，也不能因为一条错误的规则把通知全拦下
-        NotifyTemplateDO broken = smsTemplate();
+        Template broken = smsTemplate();
         broken.setDedupRule("not a json");
         assertTrue(reserve(broken, "13800000010", 1L));
         broken.setDedupRule("{\"windowMinutes\":10,\"maxCount\":0}");
@@ -479,22 +478,47 @@ class ChannelRuleIntegrationTest extends IntegrationTestBase {
         }
     }
 
-    private static NotifyTemplateDO smsTemplate() {
+    private static Template smsTemplate() {
         return templateWithRule(1440, SMS_MAX_COUNT);
     }
 
-    private static NotifyTemplateDO templateWithRule(int windowMinutes, int maxCount) {
-        NotifyTemplateDO template = new NotifyTemplateDO();
+    private static Template templateWithRule(int windowMinutes, int maxCount) {
+        Template template = new Template();
         template.setCode("PATENT_FEE_DUE_SMS");
         template.setDedupRule("{\"windowMinutes\":" + windowMinutes + ",\"maxCount\":" + maxCount + "}");
         return template;
     }
 
     /**
+     * 频次去重只用到模板的编码和它的频次规则。单体时这两个值是从模板表的行里读的；
+     * 现在它们在消息体里（提交时放进去的模板快照），和模板表没关系了，所以这里用一个最小的载体
+     */
+    private static final class Template {
+        private String code;
+        private String dedupRule;
+
+        String getCode() {
+            return code;
+        }
+
+        void setCode(String code) {
+            this.code = code;
+        }
+
+        String getDedupRule() {
+            return dedupRule;
+        }
+
+        void setDedupRule(String dedupRule) {
+            this.dedupRule = dedupRule;
+        }
+    }
+
+    /**
      * @return 这次发送有没有被放行
      */
-    private boolean reserve(NotifyTemplateDO template, String phone, Long recordId) {
-        return frequencyDeduper.reserve(template, phone, recordId).allowed();
+    private boolean reserve(Template template, String phone, Long recordId) {
+        return frequencyDeduper.reserve(template.getCode(), template.getDedupRule(), phone, recordId).allowed();
     }
 
     private static RateLimitProperties.Rule rule(long rate, long intervalMs) {

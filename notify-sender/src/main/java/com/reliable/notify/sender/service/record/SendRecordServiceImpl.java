@@ -2,24 +2,17 @@ package com.reliable.notify.sender.service.record;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.reliable.notify.common.Channel;
+import com.reliable.notify.common.ErrorCode;
+import com.reliable.notify.common.ServiceException;
+import com.reliable.notify.common.mq.OutboxPayload;
 import com.reliable.notify.sender.channel.ChannelHandler;
 import com.reliable.notify.sender.channel.ChannelSendException;
 import com.reliable.notify.sender.channel.SendMessage;
-import com.reliable.notify.common.ErrorCode;
-import com.reliable.notify.common.ServiceException;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.NotifyTemplateMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
-import com.reliable.notify.common.notify.NotifyRequestJsonParser;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.sender.service.dedup.DedupTicket;
 import com.reliable.notify.sender.service.dedup.FrequencyDeduper;
-import com.reliable.notify.common.mq.OutboxPayload;
-import com.reliable.notify.common.outbox.OutboxWriter;
+import com.reliable.notify.sender.service.internal.NotifyApiGateway;
 import com.reliable.notify.sender.service.quiet.QuietHours;
 import com.reliable.notify.sender.service.ratelimit.ChannelRateLimiter;
 import com.reliable.notify.sender.service.template.TemplateRenderer;
@@ -27,10 +20,10 @@ import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -42,21 +35,13 @@ public class SendRecordServiceImpl implements SendRecordService {
     @Resource
     private SendRecordMapper sendRecordMapper;
     @Resource
-    private SendRecordLogMapper sendRecordLogMapper;
-    @Resource
-    private NotifyRequestMapper notifyRequestMapper;
-    @Resource
-    private NotifyTemplateMapper notifyTemplateMapper;
-    @Resource
-    private OutboxWriter outboxWriter;
-    @Resource
     private SendRecordTransitionService transitionService;
     @Resource
     private TemplateRenderer templateRenderer;
     @Resource
     private ChannelErrorClassifier errorClassifier;
     @Resource
-    private NotifyRequestJsonParser requestJsonParser;
+    private NotifyApiGateway notifyApiGateway;
     @Resource
     private QuietHours quietHours;
     @Resource
@@ -81,54 +66,80 @@ public class SendRecordServiceImpl implements SendRecordService {
 
     @Override
     public void consume(OutboxPayload payload) {
-        // 1. 取出通知请求。找不到的话重试也没有用，记错误日志后丢弃
-        NotifyRequestDO request = notifyRequestMapper.selectOne(
-                Wrappers.lambdaQuery(NotifyRequestDO.class).eq(NotifyRequestDO::getRequestId, payload.requestId()));
-        if (request == null) {
-            log.error("[consume][找不到通知请求，这条消息只能丢弃。requestId: {}]", payload.requestId());
+        // 1. 消息体里带着发送所需的全部数据（渠道、接收人、模板变量、模板内容），不用回表。
+        //    旧格式的消息体不带这些，到接入服务去取；取不到的话这条消息只能丢弃
+        OutboxPayload message = completePayload(payload);
+        if (message == null) {
             return;
         }
-        NotifyTemplateDO template = notifyTemplateMapper.selectOne(
-                Wrappers.lambdaQuery(NotifyTemplateDO.class).eq(NotifyTemplateDO::getCode, request.getTemplateCode()));
+        OutboxPayload.Template template = message.template();
 
         // 2. 确定要处理哪些接收人：普通消息是请求里的全部接收人，补偿消息只针对一条发送记录
         List<String> receivers;
-        if (payload.recordId() != null) {
-            SendRecordDO target = sendRecordMapper.selectById(payload.recordId());
-            if (target == null || !target.getRequestId().equals(request.getRequestId())) {
-                log.error("[consume][补偿消息指向的发送记录不存在，只能丢弃。recordId: {}]", payload.recordId());
+        if (message.isTargeted()) {
+            SendRecordDO target = sendRecordMapper.selectById(message.recordId());
+            if (target == null || !target.getRequestId().equals(message.requestId())) {
+                log.error("[consume][补偿消息指向的发送记录不存在，只能丢弃。recordId: {}]", message.recordId());
                 return;
             }
             receivers = List.of(target.getReceiver());
         } else {
-            receivers = requestJsonParser.receivers(request);
+            receivers = message.receivers();
         }
 
         // 3. 逐个接收人处理。只要有一个人是「可重试的失败」，整条消息就抛异常，让 RocketMQ 稍后重新投递。
         //    重新投递时，已经成功的接收人会被状态机跳过，不会重复发送
         boolean needRetry = false;
         for (String receiver : receivers) {
-            if (processReceiver(request, template, receiver) == Outcome.RETRY_LATER) {
+            if (processReceiver(message, template, receiver) == Outcome.RETRY_LATER) {
                 needRetry = true;
             }
         }
         if (needRetry) {
-            throw new RetryableSendException("有接收人发送失败且可以重试。requestId: " + payload.requestId());
+            throw new RetryableSendException("有接收人发送失败且可以重试。requestId: " + message.requestId());
+        }
+    }
+
+    /**
+     * 消息体完整就原样返回；不完整（拆分之前提交的旧格式消息，或者内容坏了）就向接入服务取这个请求最初提交时的消息体
+     *
+     * @return 完整的消息体；请求在接入服务那里已经不存在时返回 null，这条消息只能丢弃
+     * @throws RuntimeException 接入服务连不上或超时：异常抛出去让 RocketMQ 稍后重新投递
+     */
+    private OutboxPayload completePayload(OutboxPayload payload) {
+        if (payload.isComplete()) {
+            return payload;
+        }
+        log.info("[consume][消息体不完整，向接入服务取完整的消息体。requestId: {}]", payload.requestId());
+        try {
+            // 取回来的是「针对这个请求的全部接收人」的消息体，要保留原来针对的那一条记录
+            return notifyApiGateway.payloadOf(payload.requestId()).forRecord(payload.recordId());
+        } catch (ServiceException ex) {
+            if (ex.getCode() == ErrorCode.NOT_FOUND.getCode()) {
+                log.error("[consume][找不到通知请求，这条消息只能丢弃。requestId: {}]", payload.requestId());
+                return null;
+            }
+            throw ex;
+        } catch (RuntimeException ex) {
+            throw NotifyApiGateway.unavailable("取回这条通知的内容", ex);
         }
     }
 
     /**
      * 处理一个接收人
+     *
+     * @param message  这条通知的消息体。被推迟时要靠它写一条重新投递的消息
+     * @param template 模板在提交那一刻的内容
      */
-    private Outcome processReceiver(NotifyRequestDO request, NotifyTemplateDO template, String receiver) {
-        String requestId = request.getRequestId();
+    private Outcome processReceiver(OutboxPayload message, OutboxPayload.Template template, String receiver) {
+        String requestId = message.requestId();
         Channel channel;
         try {
-            channel = Channel.valueOf(request.getChannel());
+            channel = Channel.valueOf(message.channel());
         } catch (IllegalArgumentException ex) {
             // 数据有问题，重试没有意义
             log.error("[processReceiver][通知请求的渠道无法识别，只能丢弃。requestId: {}，渠道: {}]",
-                    requestId, request.getChannel());
+                    requestId, message.channel());
             return Outcome.SKIPPED;
         }
 
@@ -156,14 +167,14 @@ public class SendRecordServiceImpl implements SendRecordService {
         //    同一条消息被重复投递时，两个线程处理的是同一条记录，不能各自判断、各自改状态
 
         // 4.1 夜间屏蔽：非紧急通知在屏蔽时段里不发，退回去等到时段结束再投递
-        Optional<LocalDateTime> quietUntil = quietHours.shouldDefer(template);
+        Optional<LocalDateTime> quietUntil = quietHours.shouldDefer(Boolean.TRUE.equals(template.urgent()));
         if (quietUntil.isPresent()) {
-            transitionService.deferUntil(record, attempt, quietHours.reason(), quietUntil.get());
+            transitionService.deferUntil(message, record, attempt, quietHours.reason(), quietUntil.get());
             return Outcome.DEFERRED;
         }
 
         // 4.2 频次去重：给这次发送占一个名额。占不到说明这个接收人最近收到的太多了，不再发
-        DedupTicket ticket = frequencyDeduper.reserve(template, receiver, record.getId());
+        DedupTicket ticket = frequencyDeduper.reserve(message.templateCode(), template.dedupRule(), receiver, record.getId());
         if (!ticket.allowed()) {
             transitionService.markFiltered(record.getId(), requestId, attempt, ticket.reason());
             return Outcome.FILTERED;
@@ -175,7 +186,7 @@ public class SendRecordServiceImpl implements SendRecordService {
             // 名额先还回去，下一次重新处理时会重新占
             ticket.release();
             int timesDeferred = (record.getDeferCount() != null ? record.getDeferCount() : 0) + 1;
-            transitionService.deferForRateLimit(record, attempt,
+            transitionService.deferForRateLimit(message, record, attempt,
                     "渠道限流（" + rateLimiter.describeRule(channel) + "），没有发送", rateLimiter.nextDeferDelayMs(timesDeferred));
             return Outcome.DEFERRED;
         }
@@ -186,12 +197,10 @@ public class SendRecordServiceImpl implements SendRecordService {
             if (handler == null) {
                 throw new ChannelSendException(false, "没有「" + channel + "」渠道的处理器");
             }
-            if (template == null) {
-                throw new ChannelSendException(false, "模板不存在：" + request.getTemplateCode());
-            }
-            Map<String, Object> params = requestJsonParser.params(request);
-            String title = templateRenderer.render(template.getTitle(), params);
-            String content = templateRenderer.render(template.getContent(), params);
+            Map<String, Object> params = message.params() != null ? message.params() : Map.of();
+            // 模板是提交那一刻的快照（在消息体里）。提交之后模板被修改或删除，都不影响已经在路上的这条通知
+            String title = templateRenderer.render(template.title(), params);
+            String content = templateRenderer.render(template.content(), params);
             // 把最终要发的内容记下来，排查问题时能直接看到发了什么
             sendRecordMapper.updateContent(record.getId(), content);
             handler.send(new SendMessage(record.getId(), requestId, receiver, title, content));
@@ -264,31 +273,29 @@ public class SendRecordServiceImpl implements SendRecordService {
     // ====================================
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SendRecordDO retryDeadRecord(Long recordId) {
         // 1. 校验记录存在
         SendRecordDO record = sendRecordMapper.selectById(recordId);
         if (record == null) {
             throw new ServiceException(ErrorCode.NOT_FOUND, "发送记录不存在：" + recordId);
         }
-        NotifyRequestDO request = notifyRequestMapper.selectOne(
-                Wrappers.lambdaQuery(NotifyRequestDO.class).eq(NotifyRequestDO::getRequestId, record.getRequestId()));
 
-        // 2. DEAD → PENDING。条件更新：只有仍然处于 DEAD 的记录才能被补偿，避免两个人同时点、或者补偿一条正在发送的记录
-        if (sendRecordMapper.casStatus(recordId, SendRecordStatus.DEAD.name(), SendRecordStatus.PENDING.name(), "") == 0) {
-            throw new ServiceException(ErrorCode.STATE_CONFLICT,
-                    "只有 DEAD 状态的记录可以人工补偿，当前状态：" + record.getStatus());
+        // 2. 取这个请求最初提交时的消息体。它在接入服务那里（通知请求和模板都归接入服务），这里读不到。
+        //    单体时是直接查 notify_request，拆分后变成一次服务之间的调用。放在事务之外：接入服务不在线时不去占数据库连接
+        OutboxPayload payload;
+        try {
+            payload = notifyApiGateway.payloadOf(record.getRequestId());
+        } catch (ServiceException ex) {
+            if (ex.getCode() == ErrorCode.NOT_FOUND.getCode()) {
+                throw new ServiceException(ErrorCode.NOT_FOUND, "通知请求不存在，没法补偿：" + record.getRequestId());
+            }
+            throw ex;
+        } catch (RuntimeException ex) {
+            throw NotifyApiGateway.unavailable("取回这条通知的内容", ex);
         }
-        SendRecordLogDO sendRecordLog = new SendRecordLogDO();
-        sendRecordLog.setRecordId(recordId);
-        sendRecordLog.setRequestId(record.getRequestId());
-        sendRecordLog.setFromStatus(SendRecordStatus.DEAD.name());
-        sendRecordLog.setToStatus(SendRecordStatus.PENDING.name());
-        sendRecordLog.setDetail("人工补偿：重置为 PENDING，并重新写入 outbox");
-        sendRecordLogMapper.insert(sendRecordLog);
 
-        // 3. 重新写一条 outbox 消息，只针对这一条记录。和上一步在同一个事务里，复用模块 1 的投递链路
-        outboxWriter.insert(record.getRequestId(), request != null ? request.getBizKey() : null, recordId);
+        // 3. DEAD → PENDING，并写一条只针对这一条记录的重新投递消息。两步在同一个本地事务里
+        transitionService.retryDead(record, payload);
 
         return sendRecordMapper.selectById(recordId);
     }
@@ -302,8 +309,34 @@ public class SendRecordServiceImpl implements SendRecordService {
         // 1. 先查出来，再逐条处理。每一条的重置和重新投递在各自的事务里，互不影响
         List<Long> recordIds = sendRecordMapper.selectStaleSendingIds(staleMinutes, 100);
         int reset = 0;
+        // 同一个请求可能有多条记录都卡住了，内容只向接入服务取一次
+        Map<String, OutboxPayload> payloads = new HashMap<>();
         for (Long recordId : recordIds) {
-            if (transitionService.resetStaleSending(recordId, staleMinutes)) {
+            SendRecordDO record = sendRecordMapper.selectById(recordId);
+            if (record == null) {
+                continue;
+            }
+            // 2. 重新投递要有这条通知的内容，向接入服务取。接入服务不在线时这一条这一轮不重置，下一轮再试：
+            //    记录还是 SENDING，下一轮还会被查出来，不会漏
+            OutboxPayload payload;
+            try {
+                payload = payloads.get(record.getRequestId());
+                if (payload == null) {
+                    payload = notifyApiGateway.payloadOf(record.getRequestId());
+                    payloads.put(record.getRequestId(), payload);
+                }
+            } catch (ServiceException ex) {
+                if (ex.getCode() == ErrorCode.NOT_FOUND.getCode()) {
+                    log.error("[resetStaleSending][找不到通知请求，这条记录没法重发，只能跳过。recordId: {}]", recordId);
+                    continue;
+                }
+                throw ex;
+            } catch (RuntimeException ex) {
+                log.warn("[resetStaleSending][接入服务不可用，记录 {} 这一轮不重置，下一轮再试。原因: {}]",
+                        recordId, ex.toString());
+                continue;
+            }
+            if (transitionService.resetStaleSending(recordId, staleMinutes, payload)) {
                 reset++;
             }
         }
@@ -336,7 +369,7 @@ public class SendRecordServiceImpl implements SendRecordService {
         FILTERED,
 
         /**
-         * 这一次不发送，稍后再发（渠道限流、夜间屏蔽）：记录已退回 PENDING，并写了一条延迟的 outbox 消息
+         * 这一次不发送，稍后再发（渠道限流、夜间屏蔽）：记录已退回 PENDING，并写了一条延迟的重新投递消息
          */
         DEFERRED,
 

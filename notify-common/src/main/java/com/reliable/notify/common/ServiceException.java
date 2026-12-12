@@ -19,4 +19,12 @@ public class ServiceException extends RuntimeException {
         super(message);
         this.code = errorCode.getCode();
     }
+
+    /**
+     * 按业务码构造。用在「别的服务用 CommonResult 回答了一个业务错误，这里原样转述」的场合
+     */
+    public ServiceException(int code, String message) {
+        super(message);
+        this.code = code;
+    }
 }

@@ -1,36 +1,43 @@
 package com.reliable.notify.sender.service.record;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.reliable.notify.test.IntegrationTestBase;
+import com.reliable.notify.common.CommonResult;
+import com.reliable.notify.common.mq.OutboxPayload;
+import com.reliable.notify.sender.Messages;
 import com.reliable.notify.sender.channel.MockSmsChannelHandler;
 import com.reliable.notify.common.MockSmsFailKind;
 import com.reliable.notify.sender.channel.MockSmsProperties;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
-import com.reliable.notify.common.mq.OutboxPayload;
+import com.reliable.notify.sender.client.NotifyApiClient;
+import com.reliable.notify.sender.dal.dataobject.SendOutboxMessageDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordLogDO;
+import com.reliable.notify.sender.dal.mysql.SendOutboxMessageMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
+import com.reliable.notify.test.IntegrationTestBase;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -41,11 +48,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 死信、人工补偿、SENDING 超时 + 真实 MySQL 的集成测试。
  * （链路查询接口原来也在这里测，拆分后它属于接入服务，用例见 notify-api 的 NotifyTraceApiTest）
  * 这里用短信渠道，mock 短信处理器不需要任何外部依赖
+ *
+ * 拆分后人工补偿和超时重发要重新投递这条通知，而它的内容在接入服务那里（通知请求和模板都归接入服务）。
+ * 所以这两种情况会多一次到接入服务的调用，用例里用一个 Mock 的客户端顶替；接入服务不可用时的表现也有用例
  */
 @Tag("mysql")
 // 基类里夜间屏蔽是关着的；这里再打开同步对照接口，验证它不写库、不进队列
 @SpringBootTest(properties = {
-        "notify.outbox.scan-interval-ms=3600000",
         "notify.send-record.stale-check-interval-ms=3600000",
         "notify.compare.sync-endpoint-enabled=true",
         "rocketmq.name-server=127.0.0.1:19876"
@@ -63,26 +72,39 @@ class SendRecordStateTest extends IntegrationTestBase {
     @Resource
     private SendRecordTransitionService transitionService;
     @Resource
-    private NotifyRequestMapper notifyRequestMapper;
-    @Resource
     private SendRecordMapper sendRecordMapper;
     @Resource
     private SendRecordLogMapper sendRecordLogMapper;
     @Resource
-    private OutboxMessageMapper outboxMessageMapper;
+    private SendOutboxMessageMapper sendOutboxMessageMapper;
     @Resource
     private MockSmsProperties mockSmsProperties;
     @Resource
-    private ObjectMapper objectMapper;
-    @Resource
     private MockSmsChannelHandler mockSmsChannelHandler;
+
+    /**
+     * 到接入服务取消息体的那次调用，接入服务不在测试进程里，用 Mock 顶替。
+     * 它手里有的消息体就是下面 payloads 里登记的那些（模拟「这些请求在接入服务那里提交过」）
+     */
+    @MockitoBean
+    private NotifyApiClient notifyApiClient;
+
+    private final Map<String, OutboxPayload> payloads = new HashMap<>();
+
+    @BeforeEach
+    void standInForTheApiService() {
+        when(notifyApiClient.payload(anyString())).thenAnswer(invocation -> {
+            OutboxPayload payload = payloads.get((String) invocation.getArgument(0));
+            // 单体时请求不存在的话补偿照样往下走（bizKey 为空）。现在没有消息体就没法重新投递，接入服务会回答 404
+            return payload != null ? CommonResult.success(payload) : CommonResult.error(404, "通知请求不存在");
+        });
+        // 同步对照接口要的模板
+        when(notifyApiClient.template(SMS_TEMPLATE)).thenReturn(CommonResult.success(Messages.templateDetail(SMS_TEMPLATE)));
+    }
 
     @AfterEach
     void cleanUp() {
-        sendRecordLogMapper.delete(null);
-        sendRecordMapper.delete(null);
-        outboxMessageMapper.delete(null);
-        notifyRequestMapper.delete(null);
+        clearTables("send_record_log", "send_record", "send_outbox");
         // 把 mock 短信的配置恢复成默认值，不影响后面的用例
         mockSmsProperties.setDelayMs(50);
         mockSmsProperties.setFailRate(0.0);
@@ -95,7 +117,8 @@ class SendRecordStateTest extends IntegrationTestBase {
 
     @Test
     void testMarkDeadOnlyTouchesRecordsNotYetFinal() {
-        String requestId = insertRequest(List.of(PHONE, "13800000001", "13800000002"));
+        OutboxPayload message = message(PHONE, "13800000001", "13800000002");
+        String requestId = message.requestId();
         // 一条还在等重试，一条发送中，一条已经成功
         SendRecordDO pending = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         SendRecordDO sending = transitionService.createPendingRecord(requestId, "SMS", "13800000001");
@@ -121,7 +144,8 @@ class SendRecordStateTest extends IntegrationTestBase {
 
     @Test
     void testRetryDeadRecordResetsAndWritesOutbox() throws Exception {
-        String requestId = insertRequest(List.of(PHONE));
+        OutboxPayload message = message(PHONE);
+        String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         sendRecordService.markDead(new OutboxPayload(requestId, "k"));
 
@@ -130,18 +154,21 @@ class SendRecordStateTest extends IntegrationTestBase {
                 .andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data.status").value("PENDING"));
 
-        // 状态从 DEAD 回到 PENDING，并且重新写了一条只针对这条记录的 outbox 消息
+        // 状态从 DEAD 回到 PENDING，并且重新写了一条只针对这条记录的投递消息（在发送服务自己的 send_outbox 里）
         SendRecordDO reloaded = reload(record);
         assertEquals("PENDING", reloaded.getStatus());
         assertEquals("", reloaded.getFailReason());
         assertTrue(lastLog(record).getDetail().contains("人工补偿"));
-        OutboxMessageDO outbox = outboxMessageMapper.selectOne(Wrappers.lambdaQuery(OutboxMessageDO.class)
-                .eq(OutboxMessageDO::getRequestId, requestId));
+        SendOutboxMessageDO outbox = sendOutboxOf(requestId);
         assertEquals("NEW", outbox.getStatus());
-        assertTrue(outbox.getPayload().contains("\"recordId\":" + record.getId()));
+        OutboxPayload redelivery = Messages.stored(outbox);
+        assertEquals(record.getId(), redelivery.recordId(), "只针对被补偿的这一条记录");
+        // 重新投递的消息和当初提交的是同一条通知：内容取自接入服务保存的消息体
+        assertEquals(message.template(), redelivery.template());
+        assertEquals(List.of(PHONE), redelivery.receivers());
 
         // 补偿消息被消费：这次渠道是好的，发送成功
-        sendRecordService.consume(objectMapper.readValue(outbox.getPayload(), OutboxPayload.class));
+        sendRecordService.consume(redelivery);
         assertEquals("SUCCESS", reload(record).getStatus());
 
         // 已经不是 DEAD 了，再补偿一次会被拒绝
@@ -152,8 +179,8 @@ class SendRecordStateTest extends IntegrationTestBase {
 
     @Test
     void testRetryRejectsRecordThatIsNotDead() throws Exception {
-        String requestId = insertRequest(List.of(PHONE));
-        SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
+        OutboxPayload message = message(PHONE);
+        SendRecordDO record = transitionService.createPendingRecord(message.requestId(), "SMS", PHONE);
 
         mockMvc.perform(post("/admin/records/{id}/retry", record.getId()))
                 .andExpect(status().isConflict())
@@ -166,13 +193,46 @@ class SendRecordStateTest extends IntegrationTestBase {
                 .andExpect(status().isNotFound());
     }
 
+    @Test
+    void testRetryAnswers503WhenTheApiIsDown() throws Exception {
+        // 重新投递要有这条通知的内容，它在接入服务那里。接入服务连不上时补偿做不成：
+        // 明确回答 503「稍后重试」，记录保持 DEAD，等接入服务恢复后再补偿
+        OutboxPayload message = message(PHONE);
+        SendRecordDO record = transitionService.createPendingRecord(message.requestId(), "SMS", PHONE);
+        sendRecordService.markDead(new OutboxPayload(message.requestId(), "k"));
+        when(notifyApiClient.payload(anyString())).thenThrow(new ResourceAccessException("I/O error: Connection refused"));
+
+        mockMvc.perform(post("/admin/records/{id}/retry", record.getId()))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value(503))
+                .andExpect(jsonPath("$.msg").value("接入服务暂时不可用，没法取回这条通知的内容，请稍后重试"));
+
+        assertEquals("DEAD", reload(record).getStatus(), "没补偿成，状态不变");
+        assertEquals(0L, sendOutboxMessageMapper.selectCount(null).longValue(), "也没有写出重新投递的消息");
+    }
+
+    @Test
+    void testRetryAnswers404WhenTheRequestNoLongerExistsInTheApi() throws Exception {
+        // 通知请求在接入服务那里已经没有了（正常情况下不会发生：系统不删通知请求）。没有内容就没法重发
+        OutboxPayload message = message(PHONE);
+        SendRecordDO record = transitionService.createPendingRecord(message.requestId(), "SMS", PHONE);
+        sendRecordService.markDead(new OutboxPayload(message.requestId(), "k"));
+        payloads.clear();
+
+        mockMvc.perform(post("/admin/records/{id}/retry", record.getId()))
+                .andExpect(status().isNotFound());
+
+        assertEquals("DEAD", reload(record).getStatus());
+    }
+
     // ====================================
     // SENDING 超时
     // ====================================
 
     @Test
     void testStaleSendingIsResetAndRepublished() {
-        String requestId = insertRequest(List.of(PHONE, "13800000001"));
+        OutboxPayload message = message(PHONE, "13800000001");
+        String requestId = message.requestId();
         SendRecordDO stale = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         transitionService.markSending(stale.getId(), requestId);
         SendRecordDO fresh = transitionService.createPendingRecord(requestId, "SMS", "13800000001");
@@ -185,21 +245,44 @@ class SendRecordStateTest extends IntegrationTestBase {
         int reset = sendRecordService.resetStaleSending(2);
 
         assertEquals(1, reset);
-        // 超时的那条：重置为 PENDING，并重新写了一条 outbox 消息
+        // 超时的那条：重置为 PENDING，并重新写了一条投递消息
         SendRecordDO reloaded = reload(stale);
         assertEquals("PENDING", reloaded.getStatus());
         assertTrue(reloaded.getFailReason().contains("疑似消费者在发送途中崩溃"));
-        OutboxMessageDO outbox = outboxMessageMapper.selectOne(Wrappers.lambdaQuery(OutboxMessageDO.class)
-                .eq(OutboxMessageDO::getRequestId, requestId));
-        assertTrue(outbox.getPayload().contains("\"recordId\":" + stale.getId()));
+        OutboxPayload redelivery = Messages.stored(sendOutboxOf(requestId));
+        assertEquals(stale.getId(), redelivery.recordId());
         // 刚开始发送的那条不受影响
         assertEquals("SENDING", reload(fresh).getStatus());
     }
 
-    // ====================================
-    // 接口：链路查询、mock 短信配置
-    // ====================================
+    @Test
+    void testStaleSendingIsLeftForTheNextRoundWhenTheApiIsDown() {
+        // 接入服务连不上：取不到这条通知的内容，这一条这一轮不重置（记录还是 SENDING，下一轮还会被查出来，不会漏）。
+        // 别的记录不受影响，定时任务也不会因此抛异常
+        OutboxPayload message = message(PHONE, "13800000001");
+        String requestId = message.requestId();
+        SendRecordDO stale = transitionService.createPendingRecord(requestId, "SMS", PHONE);
+        transitionService.markSending(stale.getId(), requestId);
+        sendRecordMapper.update(null, Wrappers.lambdaUpdate(SendRecordDO.class)
+                .eq(SendRecordDO::getId, stale.getId())
+                .set(SendRecordDO::getUpdatedAt, LocalDateTime.now().minusMinutes(10)));
+        when(notifyApiClient.payload(anyString())).thenThrow(new ResourceAccessException("I/O error: Connection refused"));
 
+        assertEquals(0, sendRecordService.resetStaleSending(2));
+        assertEquals("SENDING", reload(stale).getStatus(), "接入服务不可用时不重置");
+        assertEquals(0L, sendOutboxMessageMapper.selectCount(null).longValue());
+
+        // 接入服务恢复后，下一轮照常重置并重新投递。
+        // 用 doReturn 而不是 when(...)：when 里会先调用一次这个方法，旧的桩还在，会直接把异常抛出来
+        doReturn(CommonResult.success(message)).when(notifyApiClient).payload(anyString());
+        assertEquals(1, sendRecordService.resetStaleSending(2));
+        assertEquals("PENDING", reload(stale).getStatus());
+        assertEquals(stale.getId(), Messages.stored(sendOutboxOf(requestId)).recordId());
+    }
+
+    // ====================================
+    // 接口：mock 短信配置、同步对照
+    // ====================================
 
     @Test
     void testMockSmsConfigApi() throws Exception {
@@ -242,27 +325,31 @@ class SendRecordStateTest extends IntegrationTestBase {
 
         // 渠道确实被调用了
         assertEquals(1, mockSmsChannelHandler.sentCount("13800000099"));
-        // 三张表一行都没写
-        assertEquals(0L, notifyRequestMapper.selectCount(null).longValue());
-        assertEquals(0L, outboxMessageMapper.selectCount(null).longValue());
+        // 发送服务自己的两张表一行都没写（通知请求和 outbox 归接入服务，这个账号本来就写不了）
         assertEquals(0L, sendRecordMapper.selectCount(null).longValue());
+        assertEquals(0L, sendOutboxMessageMapper.selectCount(null).longValue());
     }
 
     // ====================================
     // 辅助方法
     // ====================================
 
-    private String insertRequest(List<String> receivers) {
+    /**
+     * 造一条用初始短信模板发的通知，并在「接入服务」那里登记（人工补偿、超时重发时会来取）
+     */
+    private OutboxPayload message(String... phones) {
         String requestId = UUID.randomUUID().toString().replace("-", "");
-        NotifyRequestDO request = new NotifyRequestDO();
-        request.setRequestId(requestId);
-        request.setBizKey("it:" + requestId);
-        request.setTemplateCode(SMS_TEMPLATE);
-        request.setChannel("SMS");
-        request.setReceivers(toJson(receivers));
-        request.setParams(toJson(Map.of("patentName", "某种电池", "dueDate", "2027-01-10")));
-        notifyRequestMapper.insert(request);
-        return requestId;
+        OutboxPayload payload = Messages.fromTemplate(SMS_TEMPLATE, requestId, "it:" + requestId, List.of(phones),
+                Map.of("patentName", "某种电池", "dueDate", "2027-01-10"));
+        payloads.put(requestId, payload);
+        return payload;
+    }
+
+    private SendOutboxMessageDO sendOutboxOf(String requestId) {
+        SendOutboxMessageDO outbox = sendOutboxMessageMapper.selectOne(
+                Wrappers.lambdaQuery(SendOutboxMessageDO.class).eq(SendOutboxMessageDO::getRequestId, requestId));
+        assertTrue(outbox != null, "找不到重新投递的消息：" + requestId);
+        return outbox;
     }
 
     private SendRecordDO reload(SendRecordDO record) {
@@ -275,13 +362,5 @@ class SendRecordStateTest extends IntegrationTestBase {
                 .orderByDesc(SendRecordLogDO::getId));
         assertTrue(!logs.isEmpty(), "记录 " + record.getId() + " 应该有状态变更日志");
         return logs.get(0);
-    }
-
-    private String toJson(Object value) {
-        try {
-            return objectMapper.writeValueAsString(value);
-        } catch (Exception ex) {
-            throw new IllegalStateException(ex);
-        }
     }
 }

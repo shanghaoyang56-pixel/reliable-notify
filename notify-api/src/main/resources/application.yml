@@ -10,13 +10,23 @@ spring:
     # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
     # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            # 服务之间调用的超时。连接 1 秒、读 5 秒：对方卡住不响应时，这里的请求线程最多等这么久，不会一直挂着
+            connect-timeout: 1000
+            read-timeout: 5000
   datasource:
     # MySQL 镜像默认是 UTC，会比本地时间慢 8 小时。时区在服务端解决：
     # docker-compose.yml 里用 --default-time-zone=+08:00 把它调成北京时间，这里不需要再动连接时区。
     # （不要加 forceConnectionTimeZoneToSession=true：它依赖服务端装载了命名时区表，没装的 MySQL 会直接连不上）
     url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
-    username: notify
-    password: notify
+    # 这个服务自己的数据库账号：只对 notify_request、outbox_message、notify_template 有权限，别的表一执行就会被数据库拒绝。
+    # 账号是 sql/03_accounts.sql 建的，密码是本地开发用的默认值
+    username: notify_api
+    password: notify_api
     hikari:
       # 连接池默认只有 10 个连接。单体时接口、转发器、消费线程共用一个池，10 个不够：压测时消费者一干活，接口就拿不到连接，
       # 10 个并发下接口吞吐从 283 掉到 109（条/秒）。调到 30 之后接口不再被拖慢，数字见 docs/load-test-report.md。
@@ -41,6 +51,9 @@ rocketmq:
 notify:
   # 通知消息统一投递到这个 Topic
   topic: notify-send-topic
+  clients:
+    # 发送服务的地址。链路查询要通过它拿发送记录和状态变更历史（那些表归发送服务）
+    sender-url: http://127.0.0.1:${SENDER_PORT:9102}
   outbox:
     # 转发器开关。关掉之后这个实例不投递 outbox 里的消息（只扫不发的「把间隔调大」做不到这一点：
     # 定时任务在启动时会先跑一次）。测试「写库之后、投递之前进程崩溃」时，由测试程序另起的子进程把它关掉
@@ -70,4 +83,4 @@ springdoc:
 logging:
   level:
     # 想看转发器实际执行的 SQL（包括 FOR UPDATE SKIP LOCKED），保持 debug
-    com.reliable.notify.common.dal.mysql: debug
+    com.reliable.notify.api.dal.mysql: debug

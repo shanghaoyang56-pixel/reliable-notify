@@ -1,20 +1,16 @@
 package com.reliable.notify.sender.service.quiet;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.reliable.notify.test.IntegrationTestBase;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.NotifyTemplateMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
 import com.reliable.notify.common.mq.OutboxPayload;
+import com.reliable.notify.sender.Messages;
+import com.reliable.notify.sender.dal.dataobject.SendOutboxMessageDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordLogDO;
+import com.reliable.notify.sender.dal.mysql.SendOutboxMessageMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.sender.service.record.SendRecordService;
+import com.reliable.notify.test.IntegrationTestBase;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,15 +37,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 夜间屏蔽 + 真实 MySQL 的集成测试：屏蔽时段里的通知被退回 PENDING，并写一条到屏蔽结束才投递的 outbox 消息。
+ * 夜间屏蔽 + 真实 MySQL 的集成测试：屏蔽时段里的通知被退回 PENDING，并写一条到屏蔽结束才投递的消息。
  * 用短信渠道，mock 短信处理器不需要任何外部依赖
+ *
+ * 拆分后被推迟的消息写进的是发送服务自己的本地消息表 send_outbox（不再是接入服务的 outbox_message），
+ * 和改状态仍然在同一个本地事务里
  */
 @Tag("mysql")
 // 基类里把夜间屏蔽关掉了，这里显式打开
 @SpringBootTest(properties = {
         "notify.quiet-hours.enabled=true",
-        "notify.outbox.scan-interval-ms=3600000",
-        "notify.send-record.stale-check-interval-ms=3600000",
         "rocketmq.name-server=127.0.0.1:19876"
 })
 @AutoConfigureMockMvc
@@ -65,17 +62,11 @@ class QuietHoursDeferTest extends IntegrationTestBase {
     @Resource
     private QuietHoursProperties quietHoursProperties;
     @Resource
-    private NotifyTemplateMapper notifyTemplateMapper;
-    @Resource
-    private NotifyRequestMapper notifyRequestMapper;
-    @Resource
-    private OutboxMessageMapper outboxMessageMapper;
+    private SendOutboxMessageMapper sendOutboxMessageMapper;
     @Resource
     private SendRecordMapper sendRecordMapper;
     @Resource
     private SendRecordLogMapper sendRecordLogMapper;
-    @Resource
-    private ObjectMapper objectMapper;
 
     @BeforeEach
     void coverNow() {
@@ -89,12 +80,7 @@ class QuietHoursDeferTest extends IntegrationTestBase {
 
     @AfterEach
     void cleanUp() {
-        sendRecordLogMapper.delete(null);
-        sendRecordMapper.delete(null);
-        outboxMessageMapper.delete(null);
-        notifyRequestMapper.delete(null);
-        notifyTemplateMapper.delete(Wrappers.lambdaQuery(NotifyTemplateDO.class)
-                .eq(NotifyTemplateDO::getCode, URGENT_SMS_TEMPLATE));
+        clearTables("send_record_log", "send_record", "send_outbox");
     }
 
     // ====================================
@@ -104,10 +90,11 @@ class QuietHoursDeferTest extends IntegrationTestBase {
     @Test
     void testNonUrgentIsDeferredUntilQuietHoursEnd() {
         String phone = "13800000031";
-        String requestId = insertRequest(SMS_TEMPLATE, phone);
+        String requestId = newRequestId();
+        OutboxPayload payload = Messages.sms(requestId, phone);
 
-        // 不抛异常 = 确认消费。这条消息由延迟的 outbox 消息带回来，不需要 RocketMQ 重试
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(requestId, "k")));
+        // 不抛异常 = 确认消费。这条消息由延迟的重新投递消息带回来，不需要 RocketMQ 重试
+        assertDoesNotThrow(() -> sendRecordService.consume(payload));
 
         SendRecordDO record = record(requestId, phone);
         assertEquals("PENDING", record.getStatus(), "屏蔽时段里的通知应该退回 PENDING");
@@ -115,14 +102,20 @@ class QuietHoursDeferTest extends IntegrationTestBase {
         assertEquals(1, record.getDeferCount());
         assertTrue(record.getFailReason().contains("夜间屏蔽"), record.getFailReason());
 
-        // 退回去的同时写了一条 outbox 消息，到屏蔽结束的时间才会被转发器投递
-        OutboxMessageDO outbox = outboxOf(requestId);
+        // 退回去的同时写了一条重新投递的消息，到屏蔽结束的时间才会被转发器投递。
+        // 写这条消息和改状态在同一个本地事务里（两张表都归发送服务），所以不需要分布式事务
+        SendOutboxMessageDO outbox = sendOutboxOf(requestId);
         assertEquals("NEW", outbox.getStatus());
-        // outbox 的投递时间只精确到秒（写 outbox 时截掉了毫秒），所以只比到秒
+        // 投递时间只精确到秒（写表时截掉了毫秒），所以只比到秒
         assertEquals(quietHoursProperties.getEnd().truncatedTo(ChronoUnit.SECONDS),
                 outbox.getNextRetryAt().toLocalTime(), "重新投递的时间应该是屏蔽结束的时间");
         assertTrue(outbox.getNextRetryAt().isAfter(LocalDateTime.now()));
-        assertTrue(outbox.getPayload().contains("\"recordId\":" + record.getId()));
+        // 重新投递的消息带着这条通知的全部内容，而且只针对刚才推迟的那一条记录
+        OutboxPayload redelivery = Messages.stored(outbox);
+        assertEquals(record.getId(), redelivery.recordId());
+        assertTrue(redelivery.isComplete(), "重新投递的消息要带上发送所需的全部数据");
+        assertEquals(payload.template(), redelivery.template(), "模板内容和最初那条消息一样");
+        assertEquals(List.of(phone), redelivery.receivers());
 
         // 链路里能看到推迟的原因
         List<SendRecordLogDO> logs = sendRecordLogMapper.selectList(Wrappers.lambdaQuery(SendRecordLogDO.class)
@@ -135,32 +128,27 @@ class QuietHoursDeferTest extends IntegrationTestBase {
 
     @Test
     void testUrgentTemplateIsNotDeferred() {
-        // 插一个紧急的短信模板，例如验证码、安全告警这一类
-        NotifyTemplateDO urgent = new NotifyTemplateDO();
-        urgent.setCode(URGENT_SMS_TEMPLATE);
-        urgent.setChannel("SMS");
-        urgent.setTitle("");
-        urgent.setContent("【专利平台】验证码 ${code}，5 分钟内有效。");
-        urgent.setUrgent(true);
-        notifyTemplateMapper.insert(urgent);
-
+        // 一个紧急的短信模板，例如验证码、安全告警这一类。「紧急」是提交时放进消息体的模板快照里的
         String phone = "13800000032";
-        String requestId = insertRequest(URGENT_SMS_TEMPLATE, phone, Map.of("code", "123456"));
+        OutboxPayload urgent = Messages.message(newRequestId(), "SMS", URGENT_SMS_TEMPLATE,
+                "", "【专利平台】验证码 ${code}，5 分钟内有效。", null, true, List.of(phone), Map.of("code", "123456"));
 
-        sendRecordService.consume(new OutboxPayload(requestId, "k"));
+        sendRecordService.consume(urgent);
 
-        SendRecordDO record = record(requestId, phone);
+        SendRecordDO record = record(urgent.requestId(), phone);
         assertEquals("SUCCESS", record.getStatus(), "紧急通知不应该被夜间屏蔽推迟");
         assertEquals(1, record.getAttempts());
+        // 没有推迟，也就没有重新投递的消息
+        assertEquals(0L, sendOutboxMessageMapper.selectCount(null).longValue());
     }
 
     @Test
     void testSendsImmediatelyWhenQuietHoursDisabled() {
         quietHoursProperties.setEnabled(false);
         String phone = "13800000033";
-        String requestId = insertRequest(SMS_TEMPLATE, phone);
+        String requestId = newRequestId();
 
-        sendRecordService.consume(new OutboxPayload(requestId, "k"));
+        sendRecordService.consume(Messages.sms(requestId, phone));
 
         assertEquals("SUCCESS", record(requestId, phone).getStatus());
     }
@@ -203,21 +191,8 @@ class QuietHoursDeferTest extends IntegrationTestBase {
     // 辅助方法
     // ====================================
 
-    private String insertRequest(String templateCode, String phone) {
-        return insertRequest(templateCode, phone, Map.of("patentName", "某种电池", "dueDate", "2027-01-10"));
-    }
-
-    private String insertRequest(String templateCode, String phone, Map<String, Object> params) {
-        String requestId = UUID.randomUUID().toString().replace("-", "");
-        NotifyRequestDO request = new NotifyRequestDO();
-        request.setRequestId(requestId);
-        request.setBizKey("it:" + requestId);
-        request.setTemplateCode(templateCode);
-        request.setChannel("SMS");
-        request.setReceivers(toJson(List.of(phone)));
-        request.setParams(toJson(params));
-        notifyRequestMapper.insert(request);
-        return requestId;
+    private static String newRequestId() {
+        return UUID.randomUUID().toString().replace("-", "");
     }
 
     private SendRecordDO record(String requestId, String receiver) {
@@ -228,18 +203,10 @@ class QuietHoursDeferTest extends IntegrationTestBase {
         return record;
     }
 
-    private OutboxMessageDO outboxOf(String requestId) {
-        OutboxMessageDO outbox = outboxMessageMapper.selectOne(
-                Wrappers.lambdaQuery(OutboxMessageDO.class).eq(OutboxMessageDO::getRequestId, requestId));
-        assertTrue(outbox != null, "找不到 outbox 消息：" + requestId);
+    private SendOutboxMessageDO sendOutboxOf(String requestId) {
+        SendOutboxMessageDO outbox = sendOutboxMessageMapper.selectOne(
+                Wrappers.lambdaQuery(SendOutboxMessageDO.class).eq(SendOutboxMessageDO::getRequestId, requestId));
+        assertTrue(outbox != null, "找不到重新投递的消息：" + requestId);
         return outbox;
-    }
-
-    private String toJson(Object value) {
-        try {
-            return objectMapper.writeValueAsString(value);
-        } catch (Exception ex) {
-            throw new IllegalStateException(ex);
-        }
     }
 }

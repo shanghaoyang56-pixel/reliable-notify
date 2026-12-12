@@ -1,11 +1,14 @@
 package com.reliable.notify.sender.service.record;
 
+import com.reliable.notify.common.ErrorCode;
+import com.reliable.notify.common.ServiceException;
 import com.reliable.notify.common.TextUtils;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
-import com.reliable.notify.common.outbox.OutboxWriter;
+import com.reliable.notify.common.mq.OutboxPayload;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordLogDO;
+import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
+import com.reliable.notify.sender.service.outbox.SendOutboxWriter;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +37,9 @@ import static com.reliable.notify.sender.service.record.SendRecordStatus.SUCCESS
  * → A 醒过来，拿着过时的结果来改状态。只判断 status = 'SENDING' 的话 A 能改成功：A 报的成功会盖住 B 还没出结果的发送；
  * A 报的失败会把 B 正在进行的发送打回 PENDING，B 成功之后改不动状态，这条通知会被再发一次。
  * 带上号之后 A 的号和 B 的号对不上，A 的写入被拒绝
+ *
+ * 「要重新投递」的消息（推迟、人工补偿、超时重发）写进的是发送服务自己的本地消息表 send_outbox，
+ * 和改状态在同一个事务里；表归发送服务，所以这几步仍然是一个本地事务，不需要分布式事务
  */
 @Service
 public class SendRecordTransitionService {
@@ -51,7 +57,7 @@ public class SendRecordTransitionService {
     @Resource
     private SendRecordLogMapper sendRecordLogMapper;
     @Resource
-    private OutboxWriter outboxWriter;
+    private SendOutboxWriter sendOutboxWriter;
     @Resource
     private Clock clock;
 
@@ -136,36 +142,38 @@ public class SendRecordTransitionService {
     }
 
     /**
-     * 被限流：退回 PENDING，并写一条 outbox 消息，过了 delayMillis 毫秒再投递一次。
+     * 被限流：退回 PENDING，并写一条 send_outbox 消息，过了 delayMillis 毫秒再投递一次。
      *
      * 这里不走 RocketMQ 的消费重试，原因是重试次数有限（本项目只重试 3 次），渠道一直很忙的话，
      * 一条消息重试几次都没排上就会被送进死信队列。限流是「等一等再发」，不是「发失败了」。
      * 要等多久由调用方算（见 ChannelRateLimiter#nextDeferDelayMs）：越是被反复推迟，等得越久
      *
+     * @param payload 这条通知的消息体，重新投递时原样带上
      * @param attempt 抢占时拿到的号
      * @param reason  没能发送的原因，写进 fail_reason 和日志
      */
     @Transactional(rollbackFor = Exception.class)
-    public void deferForRateLimit(SendRecordDO record, int attempt, String reason, long delayMillis) {
-        defer(record, attempt, reason, LocalDateTime.now(clock).plus(Duration.ofMillis(delayMillis)));
+    public void deferForRateLimit(OutboxPayload payload, SendRecordDO record, int attempt, String reason, long delayMillis) {
+        defer(payload, record, attempt, reason, LocalDateTime.now(clock).plus(Duration.ofMillis(delayMillis)));
     }
 
     /**
      * 夜间屏蔽：退回 PENDING，到 retryAt 再投递一次
      *
+     * @param payload 这条通知的消息体，重新投递时原样带上
      * @param attempt 抢占时拿到的号
      * @param reason  没能发送的原因，写进 fail_reason 和日志
      */
     @Transactional(rollbackFor = Exception.class)
-    public void deferUntil(SendRecordDO record, int attempt, String reason, LocalDateTime retryAt) {
-        defer(record, attempt, reason, retryAt);
+    public void deferUntil(OutboxPayload payload, SendRecordDO record, int attempt, String reason, LocalDateTime retryAt) {
+        defer(payload, record, attempt, reason, retryAt);
     }
 
     /**
-     * 推迟：SENDING → PENDING，并写一条到 retryAt 才能投递的 outbox 消息。
+     * 推迟：SENDING → PENDING，并写一条到 retryAt 才能投递的 send_outbox 消息。
      * 这一次没有调用渠道，所以尝试次数会被 deferSending 减回去；推迟次数加一
      */
-    private void defer(SendRecordDO record, int attempt, String reason, LocalDateTime retryAt) {
+    private void defer(OutboxPayload payload, SendRecordDO record, int attempt, String reason, LocalDateTime retryAt) {
         if (sendRecordMapper.deferSending(record.getId(), TextUtils.truncate(reason, REASON_MAX_LENGTH), attempt) == 0) {
             return;
         }
@@ -174,7 +182,7 @@ public class SendRecordTransitionService {
         insertLog(record.getId(), record.getRequestId(), SENDING.name(), PENDING.name(),
                 "第 " + times + " 次推迟：" + reason + "，" + TIME.format(retryAt) + " 再重新投递");
         // 和改状态在同一个事务里：状态退回去了，就一定有一条消息会把它重新带回来
-        outboxWriter.insert(record.getRequestId(), null, record.getId(), retryAt);
+        sendOutboxWriter.insert(payload.forRecord(record.getId()), retryAt);
     }
 
     /**
@@ -196,14 +204,34 @@ public class SendRecordTransitionService {
     }
 
     /**
-     * SENDING 超时：重置为 PENDING，并写一条 outbox 消息把它重新发一遍。
+     * 人工补偿：DEAD → PENDING，并写一条 send_outbox 消息只针对这一条记录重新投递。
+     * 条件更新：只有仍然处于 DEAD 的记录才能被补偿，避免两个人同时点、或者补偿一条正在发送的记录
+     *
+     * @param payload 这个请求最初提交时的消息体，由调用方从接入服务取回来
+     * @throws ServiceException 记录的当前状态不是 DEAD
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void retryDead(SendRecordDO record, OutboxPayload payload) {
+        if (sendRecordMapper.casStatus(record.getId(), DEAD.name(), PENDING.name(), "") == 0) {
+            throw new ServiceException(ErrorCode.STATE_CONFLICT,
+                    "只有 DEAD 状态的记录可以人工补偿，当前状态：" + record.getStatus());
+        }
+        insertLog(record.getId(), record.getRequestId(), DEAD.name(), PENDING.name(),
+                "人工补偿：重置为 PENDING，并重新写入 outbox");
+        // 和上一步在同一个事务里，之后走的和正常消息是同一条投递链路
+        sendOutboxWriter.insert(payload.forRecord(record.getId()), null);
+    }
+
+    /**
+     * SENDING 超时：重置为 PENDING，并写一条 send_outbox 消息把它重新发一遍。
      * 只有「刚好发完、还没来得及改状态就崩溃」的情况会走到这里，所以极小概率会重复发送，这是可以接受的代价。
      * 重置之后原来的线程如果又回来改状态，会因为号对不上被拒绝，见类上的说明
      *
+     * @param payload 这个请求最初提交时的消息体，由调用方从接入服务取回来
      * @return false 表示记录的状态已经变了，不需要重发
      */
     @Transactional(rollbackFor = Exception.class)
-    public boolean resetStaleSending(Long recordId, int staleMinutes) {
+    public boolean resetStaleSending(Long recordId, int staleMinutes, OutboxPayload payload) {
         int updated = sendRecordMapper.casStatus(recordId, SENDING.name(), PENDING.name(),
                 "SENDING 超过 " + staleMinutes + " 分钟没有结果，疑似消费者在发送途中崩溃");
         if (updated == 0) {
@@ -212,7 +240,7 @@ public class SendRecordTransitionService {
         SendRecordDO record = sendRecordMapper.selectById(recordId);
         insertLog(recordId, record.getRequestId(), SENDING.name(), PENDING.name(),
                 "SENDING 超过 " + staleMinutes + " 分钟没有结果，已经重置并重新投递");
-        outboxWriter.insert(record.getRequestId(), null, recordId);
+        sendOutboxWriter.insert(payload.forRecord(recordId), null);
         return true;
     }
 

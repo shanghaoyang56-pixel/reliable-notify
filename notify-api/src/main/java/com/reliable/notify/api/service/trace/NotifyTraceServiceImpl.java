@@ -1,21 +1,18 @@
 package com.reliable.notify.api.service.trace;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.reliable.notify.api.client.NotifySenderClient;
+import com.reliable.notify.api.dal.dataobject.NotifyRequestDO;
+import com.reliable.notify.api.dal.dataobject.OutboxMessageDO;
+import com.reliable.notify.api.dal.mysql.NotifyRequestMapper;
+import com.reliable.notify.api.dal.mysql.OutboxMessageMapper;
+import com.reliable.notify.api.service.notify.NotifyRequestJsonParser;
+import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.common.ErrorCode;
 import com.reliable.notify.common.ServiceException;
+import com.reliable.notify.common.rpc.SendTrace;
 import com.reliable.notify.common.vo.NotifyTraceRespVO;
 import com.reliable.notify.common.vo.OutboxTraceRespVO;
-import com.reliable.notify.common.vo.SendRecordLogRespVO;
-import com.reliable.notify.common.vo.SendRecordTraceRespVO;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
-import com.reliable.notify.common.notify.NotifyRequestJsonParser;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Service;
 
@@ -30,15 +27,13 @@ public class NotifyTraceServiceImpl implements NotifyTraceService {
     @Resource
     private OutboxMessageMapper outboxMessageMapper;
     @Resource
-    private SendRecordMapper sendRecordMapper;
-    @Resource
-    private SendRecordLogMapper sendRecordLogMapper;
-    @Resource
     private NotifyRequestJsonParser requestJsonParser;
+    @Resource
+    private NotifySenderClient notifySenderClient;
 
     @Override
     public NotifyTraceRespVO getTrace(String requestId) {
-        // 1. 通知请求
+        // 1. 通知请求。这张表归接入服务，直接查
         NotifyRequestDO request = notifyRequestMapper.selectOne(
                 Wrappers.lambdaQuery(NotifyRequestDO.class).eq(NotifyRequestDO::getRequestId, requestId));
         if (request == null) {
@@ -53,57 +48,43 @@ public class NotifyTraceServiceImpl implements NotifyTraceService {
         trace.setParams(requestJsonParser.params(request));
         trace.setCreatedAt(request.getCreatedAt());
 
-        // 2. outbox 消息
+        // 2. 接入服务自己写的 outbox 消息，也是直接查
         List<OutboxTraceRespVO> outbox = new ArrayList<>();
         for (OutboxMessageDO outboxMessage : outboxMessageMapper.selectList(
                 Wrappers.lambdaQuery(OutboxMessageDO.class)
                         .eq(OutboxMessageDO::getRequestId, requestId)
                         .orderByAsc(OutboxMessageDO::getId))) {
-            OutboxTraceRespVO outboxTrace = new OutboxTraceRespVO();
-            outboxTrace.setId(outboxMessage.getId());
-            outboxTrace.setStatus(outboxMessage.getStatus());
-            outboxTrace.setRetryCount(outboxMessage.getRetryCount());
-            outboxTrace.setPayload(outboxMessage.getPayload());
-            outboxTrace.setCreatedAt(outboxMessage.getCreatedAt());
-            outboxTrace.setUpdatedAt(outboxMessage.getUpdatedAt());
-            outbox.add(outboxTrace);
+            outbox.add(toOutboxTrace(outboxMessage));
         }
         trace.setOutbox(outbox);
 
-        // 3. 发送记录，以及每条记录的状态变更历史
-        List<SendRecordTraceRespVO> records = new ArrayList<>();
-        for (SendRecordDO sendRecord : sendRecordMapper.selectList(
-                Wrappers.lambdaQuery(SendRecordDO.class)
-                        .eq(SendRecordDO::getRequestId, requestId)
-                        .orderByAsc(SendRecordDO::getId))) {
-            SendRecordTraceRespVO recordTrace = new SendRecordTraceRespVO();
-            recordTrace.setId(sendRecord.getId());
-            recordTrace.setChannel(sendRecord.getChannel());
-            recordTrace.setReceiver(sendRecord.getReceiver());
-            recordTrace.setStatus(sendRecord.getStatus());
-            recordTrace.setAttempts(sendRecord.getAttempts());
-            recordTrace.setDeferCount(sendRecord.getDeferCount());
-            recordTrace.setFailReason(sendRecord.getFailReason());
-            recordTrace.setContent(sendRecord.getContent());
-            recordTrace.setCreatedAt(sendRecord.getCreatedAt());
-            recordTrace.setUpdatedAt(sendRecord.getUpdatedAt());
-
-            List<SendRecordLogRespVO> logs = new ArrayList<>();
-            for (SendRecordLogDO sendRecordLog : sendRecordLogMapper.selectList(
-                    Wrappers.lambdaQuery(SendRecordLogDO.class)
-                            .eq(SendRecordLogDO::getRecordId, sendRecord.getId())
-                            .orderByAsc(SendRecordLogDO::getId))) {
-                SendRecordLogRespVO logVO = new SendRecordLogRespVO();
-                logVO.setFromStatus(sendRecordLog.getFromStatus());
-                logVO.setToStatus(sendRecordLog.getToStatus());
-                logVO.setDetail(sendRecordLog.getDetail());
-                logVO.setCreatedAt(sendRecordLog.getCreatedAt());
-                logs.add(logVO);
-            }
-            recordTrace.setLogs(logs);
-            records.add(recordTrace);
-        }
-        trace.setRecords(records);
+        // 3. 发送记录、状态变更历史、发送服务自己写的延迟投递消息。这些归发送服务，别的账号读不到，只能向它要，
+        //    到这里是一次服务之间的调用（单体时是同一个库里直接查）
+        SendTrace sendTrace = sendTraceOf(requestId);
+        trace.setRecords(sendTrace.records());
+        trace.setSendOutbox(sendTrace.sendOutbox());
         return trace;
+    }
+
+    /**
+     * 向发送服务取这个请求在它那边的链路数据
+     */
+    private SendTrace sendTraceOf(String requestId) {
+        CommonResult<SendTrace> result = notifySenderClient.sendTrace(requestId);
+        if (result == null || result.getData() == null) {
+            throw new IllegalStateException("发送服务没有返回请求 " + requestId + " 的链路数据");
+        }
+        return result.getData();
+    }
+
+    private static OutboxTraceRespVO toOutboxTrace(OutboxMessageDO outboxMessage) {
+        OutboxTraceRespVO outboxTrace = new OutboxTraceRespVO();
+        outboxTrace.setId(outboxMessage.getId());
+        outboxTrace.setStatus(outboxMessage.getStatus());
+        outboxTrace.setRetryCount(outboxMessage.getRetryCount());
+        outboxTrace.setPayload(outboxMessage.getPayload());
+        outboxTrace.setCreatedAt(outboxMessage.getCreatedAt());
+        outboxTrace.setUpdatedAt(outboxMessage.getUpdatedAt());
+        return outboxTrace;
     }
 }

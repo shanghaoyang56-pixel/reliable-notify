@@ -1,6 +1,7 @@
 package com.reliable.notify.test;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -17,6 +18,7 @@ import java.io.IOException;
  * MySQL 的建表脚本和 docker-compose.yml 用的是同一份 sql/ 下的文件，所以测试里的数据库结构和本地 compose 环境是一致的
  *
  * 应用连库用的是哪个账号由各个服务自己的 application.yml 决定（和平时启动时一样），这里只把地址指到容器上。
+ * 那是各个服务自己的账号，只能读写它名下的表，别的表一执行就会被数据库拒绝，和 compose 环境里完全一样。
  * 测试自己要对账、要读写别的服务的表时，用 {@link MySqlServer#rootJdbcTemplate()}：那是 root 账号，只给测试用
  */
 public abstract class IntegrationTestBase {
@@ -59,6 +61,10 @@ public abstract class IntegrationTestBase {
         registry.add("notify.remind.cron", () -> "-");
         // 过期数据清理也不在测试里定时触发，理由同上：用例里直接调用清理方法
         registry.add("notify.cleanup.cron", () -> "-");
+        // 发送服务自己的转发器（send_outbox）和接入服务的转发器一样，不在测试里定时投递：
+        // 各个服务模块里的用例直接调用消费方法，不经过 MQ。真的走 MQ 的在 notify-e2e 的链路测试里
+        registry.add("notify.send-outbox.scan-interval-ms", () -> "3600000");
+        registry.add("notify.outbox.scan-interval-ms", () -> "3600000");
         // 夜间屏蔽在测试里默认关掉，否则晚上跑测试时所有通知都会被推迟到第二天早上。
         // 需要验证夜间屏蔽的用例在自己的 @SpringBootTest 里把它打开。
         // 不依赖这几项配置的服务读不到它们也没有影响
@@ -70,6 +76,19 @@ public abstract class IntegrationTestBase {
      */
     protected static DataSource rootDataSource() {
         return MySqlServer.get().rootDataSource();
+    }
+
+    /**
+     * 用 root 账号清空几张表。测试清理自己造的数据时用它。
+     *
+     * 不能让应用自己的 Mapper 来删：每个服务的账号对它名下的表也不是什么操作都有（通知请求、发送记录、年费记录都没有 DELETE，
+     * 见 sql/03_accounts.sql），用应用的数据源去删会被数据库拒绝，和线上一样
+     */
+    protected static void clearTables(String... tables) {
+        JdbcTemplate root = MySqlServer.get().rootJdbcTemplate();
+        for (String table : tables) {
+            root.update("DELETE FROM " + table);
+        }
     }
 
     /**

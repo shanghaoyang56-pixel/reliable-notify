@@ -1,16 +1,14 @@
 package com.reliable.notify.scheduler.service.remind;
 
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.reliable.notify.common.Channel;
 import com.reliable.notify.common.ErrorCode;
 import com.reliable.notify.common.ServiceException;
 import com.reliable.notify.common.vo.NotifySendReqVO;
 import com.reliable.notify.common.vo.PatentFeeCreateReqVO;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
-import com.reliable.notify.common.dal.dataobject.PatentFeeDO;
-import com.reliable.notify.common.dal.mysql.NotifyTemplateMapper;
-import com.reliable.notify.common.dal.mysql.PatentFeeMapper;
-import com.reliable.notify.common.notify.NotifyService;
+import com.reliable.notify.common.rpc.TemplateInfo;
+import com.reliable.notify.scheduler.dal.dataobject.PatentFeeDO;
+import com.reliable.notify.scheduler.dal.mysql.PatentFeeMapper;
+import com.reliable.notify.scheduler.service.internal.NotifyApiGateway;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -23,7 +21,6 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -37,6 +34,11 @@ import com.reliable.notify.common.vo.RemindScanResult;
  *    但锁不是绝对可靠的（实例长时间 GC 停顿、网络分区时它可能过期），所以还有第二道
  * 2. biz_key 唯一索引：请求的 biz_key 是「年费记录ID:提醒节点:到期日」，同一个提醒节点不管任务跑多少次，
  *    notify_request 里都只会有一行。这是数据库层面的保证，也是最后一道防线
+ *
+ * 定时服务不直接写通知相关的表（它的数据库账号只有 patent_fee 的权限）：每条提醒都是调用接入服务的发送接口，
+ * 和业务方手工提交走的是同一个入口，「写 notify_request + 写 outbox」这个本地事务在接入服务里完成。
+ * 所以这里没有跨服务的事务：一条提醒提交成功就是两步都成了，没提交成功就是两步都没发生，
+ * 留到下一轮扫描再补（见下面找提醒节点的逻辑），不需要分布式事务
  */
 @Slf4j
 @Service
@@ -50,9 +52,7 @@ public class RemindServiceImpl implements RemindService {
     @Resource
     private PatentFeeMapper patentFeeMapper;
     @Resource
-    private NotifyTemplateMapper notifyTemplateMapper;
-    @Resource
-    private NotifyService notifyService;
+    private NotifyApiGateway notifyApi;
     @Resource
     private RedissonClient redissonClient;
     @Resource
@@ -100,7 +100,7 @@ public class RemindServiceImpl implements RemindService {
 
         // 2. 扫描范围：今天 到 「今天 + 最远的那个提醒节点」。再往后的还不到提醒的时候
         List<Integer> aheadDays = properties.sortedAheadDays();
-        List<NotifyTemplateDO> templates = loadTemplates();
+        List<TemplateInfo> templates = loadTemplates();
         LocalDate windowEnd = today.plusDays(aheadDays.get(aheadDays.size() - 1));
 
         // 3. 按主键游标分批扫描
@@ -121,29 +121,35 @@ public class RemindServiceImpl implements RemindService {
                 int ahead = nearestAhead(daysLeft, aheadDays);
 
                 // 5. 每个模板生成一条请求。邮件模板发给负责人邮箱，短信模板发给负责人手机号
-                for (NotifyTemplateDO template : templates) {
+                for (TemplateInfo template : templates) {
                     String receiver = receiverOf(template, fee);
                     if (receiver == null) {
                         continue;
                     }
                     NotifySendReqVO reqVO = new NotifySendReqVO();
-                    reqVO.setBizKey(bizKey(fee.getId(), ahead, template.getCode(), fee.getDueDate()));
-                    reqVO.setTemplateCode(template.getCode());
+                    reqVO.setBizKey(bizKey(fee.getId(), ahead, template.code(), fee.getDueDate()));
+                    reqVO.setTemplateCode(template.code());
                     reqVO.setReceivers(List.of(receiver));
                     reqVO.setParams(params(fee));
                     try {
-                        // 6. 走的是和 POST /notify/send 完全相同的入口：同一个事务里写 notify_request 和 outbox
-                        notifyService.send(reqVO);
+                        // 6. 走的是和 POST /notify/send 完全相同的接口：接入服务在同一个本地事务里写 notify_request 和 outbox
+                        notifyApi.send(reqVO);
                         created++;
                     } catch (ServiceException ex) {
                         if (ex.getCode() == ErrorCode.BIZ_KEY_DUPLICATE.getCode()) {
-                            // 这个节点已经提醒过了：任务跑过一次，或者另一个实例抢先生成。唯一索引兜住了，属于正常情况
+                            // 这个节点已经提醒过了：任务跑过一次，或者另一个实例抢先生成。接入服务那边的唯一索引兜住了，属于正常情况
                             duplicated++;
                         } else {
                             failed++;
                             log.error("[doScan][生成提醒失败。patentFeeId: {}，模板: {}。原因: {}]",
-                                    fee.getId(), template.getCode(), ex.getMessage());
+                                    fee.getId(), template.code(), ex.getMessage());
                         }
+                    } catch (RuntimeException ex) {
+                        // 接入服务连不上、超时，或者没有给出正常的回答。这一条这一轮没有提交成功：
+                        // 库里不会有它的 notify_request，下一轮扫描到这条年费记录时还会再生成，不会漏
+                        failed++;
+                        log.error("[doScan][调用接入服务失败，这条提醒留到下一轮再生成。patentFeeId: {}，模板: {}。原因: {}]",
+                                fee.getId(), template.code(), ex.toString());
                     }
                 }
             }
@@ -188,13 +194,13 @@ public class RemindServiceImpl implements RemindService {
     /**
      * @return 这个模板对应的接收人；年费记录上没有留这一项时返回 null，也就是这个模板不提醒
      */
-    private static String receiverOf(NotifyTemplateDO template, PatentFeeDO fee) {
+    private static String receiverOf(TemplateInfo template, PatentFeeDO fee) {
         Channel channel;
         try {
-            channel = Channel.valueOf(template.getChannel());
+            channel = Channel.valueOf(template.channel());
         } catch (IllegalArgumentException ex) {
             // 配了本项目没有实现的渠道（例如站内信）
-            log.warn("[receiverOf][提醒模板 {} 对应的渠道 {} 没有实现，跳过]", template.getCode(), template.getChannel());
+            log.warn("[receiverOf][提醒模板 {} 对应的渠道 {} 没有实现，跳过]", template.code(), template.channel());
             return null;
         }
         String receiver = switch (channel) {
@@ -205,21 +211,21 @@ public class RemindServiceImpl implements RemindService {
     }
 
     /**
-     * 按配置里的顺序取出提醒模板。配置了但不存在的模板记一条告警后跳过
+     * 按配置里的顺序取出提醒模板的编码和渠道。配置了但不存在的模板记一条告警后跳过。
+     * 模板表归接入服务，所以是向它要的；取不到（接入服务不可用）时异常往上抛，这一轮扫描就不做了，
+     * 留到下一轮
      */
-    private List<NotifyTemplateDO> loadTemplates() {
-        Map<String, NotifyTemplateDO> byCode = new HashMap<>();
-        for (NotifyTemplateDO template : notifyTemplateMapper.selectList(
-                Wrappers.lambdaQuery(NotifyTemplateDO.class).in(NotifyTemplateDO::getCode, properties.getTemplates()))) {
-            byCode.put(template.getCode(), template);
+    private List<TemplateInfo> loadTemplates() {
+        List<TemplateInfo> templates = new ArrayList<>();
+        for (TemplateInfo template : notifyApi.templates(properties.getTemplates())) {
+            if (!properties.getTemplates().contains(template.code())) {
+                continue;
+            }
+            templates.add(template);
         }
-        List<NotifyTemplateDO> templates = new ArrayList<>();
         for (String code : properties.getTemplates()) {
-            NotifyTemplateDO template = byCode.get(code);
-            if (template == null) {
+            if (templates.stream().noneMatch(template -> template.code().equals(code))) {
                 log.warn("[loadTemplates][配置的提醒模板不存在，跳过：{}]", code);
-            } else {
-                templates.add(template);
             }
         }
         return templates;

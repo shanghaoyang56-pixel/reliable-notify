@@ -1,6 +1,5 @@
 package com.reliable.notify.sender.service.quiet;
 
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -97,22 +96,15 @@ class QuietHoursTest {
     void testDisabledNeverDefers() {
         setClock("2026-12-10T23:00:00");
         properties.setEnabled(false);
-        assertTrue(quietHours.shouldDefer(template(false)).isEmpty());
+        assertTrue(quietHours.shouldDefer(false).isEmpty());
     }
 
     @Test
     void testUrgentTemplateIsNotDeferred() {
         setClock("2026-12-10T23:00:00");
-        assertTrue(quietHours.shouldDefer(template(false)).isPresent(), "不紧急的通知在屏蔽时段内应该被推迟");
-        // 验证码、安全告警这一类通知不能等到早上
-        assertTrue(quietHours.shouldDefer(template(true)).isEmpty(), "紧急通知不应该被推迟");
-    }
-
-    @Test
-    void testMissingTemplateIsNotDeferred() {
-        // 模板被删掉了：不推迟，让它按原来的流程走（会被标成 FAILED，原因写明模板不存在）
-        setClock("2026-12-10T23:00:00");
-        assertTrue(quietHours.shouldDefer(null).isEmpty());
+        assertTrue(quietHours.shouldDefer(false).isPresent(), "不紧急的通知在屏蔽时段内应该被推迟");
+        // 验证码、安全告警这一类通知不能等到早上。「紧急」来自消息体里的模板快照，是提交那一刻从模板带出来的
+        assertTrue(quietHours.shouldDefer(true).isEmpty(), "紧急通知不应该被推迟");
     }
 
     @Test
@@ -126,13 +118,6 @@ class QuietHoursTest {
 
     private static LocalDateTime time(String text) {
         return LocalDateTime.parse(text);
-    }
-
-    private static NotifyTemplateDO template(boolean urgent) {
-        NotifyTemplateDO template = new NotifyTemplateDO();
-        template.setCode("T");
-        template.setUrgent(urgent);
-        return template;
     }
 
     /**

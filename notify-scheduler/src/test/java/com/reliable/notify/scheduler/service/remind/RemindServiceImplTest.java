@@ -4,11 +4,9 @@ import com.reliable.notify.common.ErrorCode;
 import com.reliable.notify.common.ServiceException;
 import com.reliable.notify.common.vo.NotifySendReqVO;
 import com.reliable.notify.common.vo.PatentFeeCreateReqVO;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
-import com.reliable.notify.common.dal.dataobject.PatentFeeDO;
-import com.reliable.notify.common.dal.mysql.NotifyTemplateMapper;
-import com.reliable.notify.common.dal.mysql.PatentFeeMapper;
-import com.reliable.notify.common.notify.NotifyService;
+import com.reliable.notify.scheduler.dal.dataobject.PatentFeeDO;
+import com.reliable.notify.scheduler.dal.mysql.PatentFeeMapper;
+import com.reliable.notify.scheduler.service.internal.NotifyApiGateway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -23,6 +21,7 @@ import org.redisson.api.RedissonClient;
 import org.redisson.client.RedisException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.time.Clock;
 import java.time.LocalDate;
@@ -35,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
@@ -42,12 +42,13 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import com.reliable.notify.common.rpc.TemplateInfo;
 import com.reliable.notify.common.vo.RemindScanResult;
 
 /**
- * 提醒扫描的单元测试：Mapper、NotifyService、Redisson 全部 Mock。
+ * 提醒扫描的单元测试：年费记录的 Mapper、和接入服务打交道的那一层（NotifyApiGateway）、Redisson 全部 Mock。
  * 验证的是「哪条记录用哪个提醒节点」「biz_key 怎么拼」「锁的三种结果分别怎么处理」「重复怎么计数」这些判断。
- * 锁和唯一索引在真实 Redis、MySQL 上的表现见 RemindServiceTest
+ * 锁在真实 Redis 上的表现见 RemindServiceTest；接入服务那边的唯一索引、提交之后的全链路见 notify-e2e 的链路测试
  */
 @ExtendWith(MockitoExtension.class)
 class RemindServiceImplTest {
@@ -57,9 +58,7 @@ class RemindServiceImplTest {
     @Mock
     private PatentFeeMapper patentFeeMapper;
     @Mock
-    private NotifyTemplateMapper notifyTemplateMapper;
-    @Mock
-    private NotifyService notifyService;
+    private NotifyApiGateway notifyApi;
     @Mock
     private RedissonClient redissonClient;
     @Mock
@@ -80,7 +79,7 @@ class RemindServiceImplTest {
         lenient().when(lock.tryLock(0, TimeUnit.SECONDS)).thenReturn(true);
         // 抢到锁之后，释放前会先确认「锁还 held 在当前线程手里」
         lenient().when(lock.isHeldByCurrentThread()).thenReturn(true);
-        lenient().when(notifyTemplateMapper.selectList(any())).thenReturn(List.of(template("EMAIL"), template("SMS")));
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL"), template("SMS")));
     }
 
     // ====================================
@@ -96,7 +95,7 @@ class RemindServiceImplTest {
         assertTrue(result.skipped());
         assertEquals(0, result.scanned());
         // 锁不在自己手里：既不扫描，也不释放（释放别人的锁会报错）
-        verifyNoInteractions(patentFeeMapper, notifyService);
+        verifyNoInteractions(patentFeeMapper, notifyApi);
         verify(lock, never()).unlock();
     }
 
@@ -143,7 +142,7 @@ class RemindServiceImplTest {
         assertEquals(2, result.created());
         assertEquals(0, result.duplicated());
         ArgumentCaptor<NotifySendReqVO> captor = ArgumentCaptor.forClass(NotifySendReqVO.class);
-        verify(notifyService, times(2)).send(captor.capture());
+        verify(notifyApi, times(2)).send(captor.capture());
         NotifySendReqVO email = captor.getAllValues().get(0);
         // 邮件和短信是两个独立的请求：业务键里用模板编码区分开
         assertEquals("patent-fee:1:ahead-7:PATENT_FEE_DUE_EMAIL:2026-12-17", email.getBizKey());
@@ -172,12 +171,12 @@ class RemindServiceImplTest {
         when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(fee(1L, daysLeft)), List.of());
         // 只配邮件模板，一个节点对应一条请求，断言简单
-        lenient().when(notifyTemplateMapper.selectList(any())).thenReturn(List.of(template("EMAIL")));
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
 
         remindService.scan();
 
         ArgumentCaptor<NotifySendReqVO> captor = ArgumentCaptor.forClass(NotifySendReqVO.class);
-        verify(notifyService).send(captor.capture());
+        verify(notifyApi).send(captor.capture());
         assertEquals("patent-fee:1:ahead-" + expectedAhead + ":PATENT_FEE_DUE_EMAIL:" + TODAY.plusDays(daysLeft),
                 captor.getValue().getBizKey());
     }
@@ -187,7 +186,7 @@ class RemindServiceImplTest {
         // 游标分页：第二次取数的游标是上一批最后一条的 id
         when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(fee(1L, 7), fee(2L, 7)), List.of(fee(5L, 7)), List.of());
-        lenient().when(notifyTemplateMapper.selectList(any())).thenReturn(List.of(template("EMAIL")));
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
 
         RemindScanResult result = remindService.scan();
 
@@ -211,17 +210,14 @@ class RemindServiceImplTest {
 
         assertEquals(1, result.created());
         ArgumentCaptor<NotifySendReqVO> captor = ArgumentCaptor.forClass(NotifySendReqVO.class);
-        verify(notifyService).send(captor.capture());
+        verify(notifyApi).send(captor.capture());
         assertEquals("PATENT_FEE_DUE_SMS", captor.getValue().getTemplateCode());
     }
 
     @Test
     public void testScanSkipsTemplateOfUnsupportedChannel() throws Exception {
         // 配了一个本项目没有实现的渠道（例如站内信）：跳过，不让一条坏配置拖垮整轮扫描
-        NotifyTemplateDO inApp = new NotifyTemplateDO();
-        inApp.setCode("IN_APP_TEMPLATE");
-        inApp.setChannel("IN_APP");
-        when(notifyTemplateMapper.selectList(any())).thenReturn(List.of(inApp));
+        when(notifyApi.templates(anyList())).thenReturn(List.of(new TemplateInfo("IN_APP_TEMPLATE", "IN_APP")));
         when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(fee(1L, 7)), List.of());
 
@@ -229,7 +225,8 @@ class RemindServiceImplTest {
 
         assertEquals(0, result.created());
         assertEquals(1, result.scanned());
-        verifyNoInteractions(notifyService);
+        // 模板的渠道还是向接入服务问了，但没有提交任何提醒
+        verify(notifyApi, never()).send(any());
     }
 
     // ====================================
@@ -238,11 +235,11 @@ class RemindServiceImplTest {
 
     @Test
     public void testDuplicateBizKeyIsCountedNotFailed() throws Exception {
-        // 这个提醒节点已经生成过了：notify_request.biz_key 的唯一索引把第二次挡了下来
+        // 这个提醒节点已经生成过了：接入服务那边 notify_request.biz_key 的唯一索引把第二次挡了下来，回答 409
         when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(fee(1L, 7)), List.of());
-        lenient().when(notifyTemplateMapper.selectList(any())).thenReturn(List.of(template("EMAIL")));
-        when(notifyService.send(any())).thenThrow(new ServiceException(ErrorCode.BIZ_KEY_DUPLICATE));
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
+        when(notifyApi.send(any())).thenThrow(new ServiceException(ErrorCode.BIZ_KEY_DUPLICATE));
 
         RemindScanResult result = remindService.scan();
 
@@ -252,12 +249,42 @@ class RemindServiceImplTest {
     }
 
     @Test
+    public void testApiBeingUnreachableIsCountedAsFailedAndLockIsReleased() throws Exception {
+        // 接入服务连不上（服务之间调用的异常，不是它回答的业务错误）：每一条都算失败，扫描不会中断，锁照常释放。
+        // 这些提醒在接入服务那边没有 notify_request，下一轮扫描还会生成
+        when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
+                .thenReturn(List.of(fee(1L, 7), fee(2L, 7)), List.of());
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
+        when(notifyApi.send(any())).thenThrow(new ResourceAccessException("I/O error: Connection refused"));
+
+        RemindScanResult result = remindService.scan();
+
+        assertEquals(2, result.scanned());
+        assertEquals(2, result.failed(), "两条都没提交成功，都算失败");
+        assertEquals(0, result.created());
+        assertEquals(0, result.duplicated(), "没提交成功不能算成「重复」");
+        verify(lock).unlock();
+    }
+
+    @Test
+    public void testTemplatesCannotBeFetched() throws Exception {
+        // 一开始就取不到模板（接入服务不可用）：这一轮扫描做不成，异常往上抛给定时任务去记日志，锁要释放
+        when(notifyApi.templates(anyList())).thenThrow(new ResourceAccessException("I/O error: Connection refused"));
+
+        assertThrows(ResourceAccessException.class, () -> remindService.scan());
+
+        // 连年费记录都没开始扫，一条提醒也没提交
+        verifyNoInteractions(patentFeeMapper);
+        verify(lock).unlock();
+    }
+
+    @Test
     public void testOtherFailureIsCountedAndScanContinues() throws Exception {
         // 模板不存在之类的错误：记一次失败，继续处理后面的记录
         when(patentFeeMapper.selectUnpaidDueBetween(any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(fee(1L, 7), fee(2L, 7)), List.of());
-        lenient().when(notifyTemplateMapper.selectList(any())).thenReturn(List.of(template("EMAIL")));
-        when(notifyService.send(any()))
+        lenient().when(notifyApi.templates(anyList())).thenReturn(List.of(template("EMAIL")));
+        when(notifyApi.send(any()))
                 .thenThrow(new ServiceException(ErrorCode.NOT_FOUND, "模板不存在"))
                 .thenReturn("request-id");
 
@@ -316,11 +343,8 @@ class RemindServiceImplTest {
         assertTrue(!result.skipped(), "这一轮应该真的扫描了");
     }
 
-    private static NotifyTemplateDO template(String channel) {
-        NotifyTemplateDO template = new NotifyTemplateDO();
-        template.setCode("PATENT_FEE_DUE_" + channel);
-        template.setChannel(channel);
-        return template;
+    private static TemplateInfo template(String channel) {
+        return new TemplateInfo("PATENT_FEE_DUE_" + channel, channel);
     }
 
     /**

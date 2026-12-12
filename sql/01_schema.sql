@@ -5,6 +5,8 @@
 --   notify_request.uk_biz_key        业务方 / 定时任务重复提交，会被数据库直接拒绝
 --   send_record.uk_request_receiver  同一条 MQ 消息重复投递，只会有一条发送记录（消费幂等）
 --   patent_fee.uk_patent_no          同一个专利号只有一条年费记录
+--
+-- 每张表归哪个服务、哪个账号能读写，见 03_accounts.sql
 
 -- 这个文件是 UTF-8 编码的，里面有中文（列注释）。镜像自带的 mysql 客户端默认按 latin1 读脚本，
 -- 不声明字符集的话，中文会被错误转码后存进库，SHOW CREATE TABLE 里看到的全是乱码
@@ -62,6 +64,26 @@ CREATE TABLE IF NOT EXISTS outbox_message (
     -- 转发器按「状态 + 可投递时间」扫描，走这个索引
     KEY idx_status_next_retry (status, next_retry_at)
 ) ENGINE = InnoDB COMMENT = '本地消息表：待投递 MQ 的消息';
+
+-- 发送服务的本地消息表：过一会儿要重新投递的消息。
+-- 渠道限流、夜间屏蔽、人工补偿、SENDING 超时重发都是「改发送记录的状态 + 写一条延迟投递的消息」，两步必须在同一个本地事务里。
+-- 这张表归发送服务（它的账号只能读写自己的表，见 03_accounts.sql），所以不能像单体那样往 outbox_message 里写
+CREATE TABLE IF NOT EXISTS send_outbox (
+    id            BIGINT      NOT NULL AUTO_INCREMENT COMMENT '主键',
+    request_id    VARCHAR(32) NOT NULL COMMENT '对应的请求号',
+    topic         VARCHAR(64) NOT NULL COMMENT '要投递到的 RocketMQ Topic',
+    payload       TEXT        NOT NULL COMMENT '消息体（JSON）。和接入服务最初投递过来的那条内容相同，只是多了只针对某一条发送记录的 recordId',
+    status        VARCHAR(8)  NOT NULL DEFAULT 'NEW' COMMENT 'NEW 待投递，SENT 已投递',
+    retry_count   INT         NOT NULL DEFAULT 0 COMMENT '投递失败次数',
+    next_retry_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最早可以投递的时间；被推迟的消息这个时间在未来',
+    created_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    -- 发送服务自己的转发器按「状态 + 可投递时间」扫描，走这个索引
+    KEY idx_status_next_retry (status, next_retry_at),
+    -- 查链路时按请求号找这些消息
+    KEY idx_request_id (request_id)
+) ENGINE = InnoDB COMMENT = '发送服务的本地消息表：被推迟的、人工补偿的、超时重发的消息';
 
 -- 发送记录：每个接收人、每个渠道一条，记录完整生命周期
 CREATE TABLE IF NOT EXISTS send_record (

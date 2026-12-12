@@ -10,11 +10,21 @@ spring:
     # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
     # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            # 服务之间调用的超时。连接 1 秒、读 5 秒：对方卡住不响应时，这里的线程最多等这么久，不会一直挂着
+            connect-timeout: 1000
+            read-timeout: 5000
   datasource:
     # 时区的说明见 notify-api 的 application.yml（连接串和那边一样）
     url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
-    username: notify
-    password: notify
+    # 这个服务自己的数据库账号：只对 patent_fee 有权限，别的表一执行就会被数据库拒绝。
+    # 账号是 sql/03_accounts.sql 建的，密码是本地开发用的默认值
+    username: notify_scheduler
+    password: notify_scheduler
     hikari:
       # 单体时接口、转发器、消费线程共用一个 30 个连接的池，拆分后这个值原样带到了三个服务里，没有重新调过。
       # 这个服务只有扫描和清理在用库，30 个是用不满的
@@ -34,9 +44,11 @@ mybatis-plus:
     banner: false
 
 notify:
-  # 提醒请求和手工提交通知写的是同一个 outbox、投递到同一个 Topic。
-  # 现在（只搬代码的阶段）这个服务还直接写接入服务的表，所以用得到它；改成通过接口调用之后这一项就不需要了
-  topic: notify-send-topic
+  clients:
+    # 接入服务：提醒通过它的发送接口提交（POST /notify/send），模板的渠道也向它要
+    api-url: http://127.0.0.1:${API_PORT:9101}
+    # 发送服务：清理时通知它删自己名下过期的状态变更日志和 send_outbox 消息
+    sender-url: http://127.0.0.1:${SENDER_PORT:9102}
   # 定时提醒：扫描 patent_fee 表，给到了提醒节点的专利年费生成通知请求
   remind:
     # 每天几点扫一次。也可以随时用 POST /admin/remind/scan 手动触发
@@ -67,4 +79,4 @@ springdoc:
 
 logging:
   level:
-    com.reliable.notify.common.dal.mysql: debug
+    com.reliable.notify.scheduler.dal.mysql: debug

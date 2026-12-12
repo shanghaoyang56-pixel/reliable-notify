@@ -1,8 +1,8 @@
 package com.reliable.notify.api.controller;
 
 import com.reliable.notify.test.IntegrationTestBase;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
+import com.reliable.notify.api.dal.mysql.NotifyRequestMapper;
+import com.reliable.notify.api.dal.mysql.OutboxMessageMapper;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;

@@ -71,11 +71,16 @@ class DeadLetterComposeTest extends ComposeTestBase {
         assertTrue(logs.stream().anyMatch(log -> "DEAD".equals(log.getFromStatus())
                 && "PENDING".equals(log.getToStatus()) && log.getDetail().contains("人工补偿")));
 
-        // 5. 链路里能看到两条 outbox 消息：提交时写的原始消息，和补偿时写的、只针对这一条记录的消息
+        // 5. 链路里能看到两条投递消息：接入服务在提交时写的原始消息，和发送服务在补偿时写的、只针对这一条记录的消息。
+        //    单体时它们在同一张表里；拆分后发送服务只能写自己的本地消息表 send_outbox，所以链路里分成两组展示
         NotifyTraceRespVO trace = getTrace(requestId);
         List<OutboxTraceRespVO> outbox = trace.getOutbox();
-        assertEquals(2, outbox.size());
-        assertTrue(outbox.get(1).getPayload().contains("\"recordId\":" + dead.getId()));
+        List<OutboxTraceRespVO> sendOutbox = trace.getSendOutbox();
+        assertEquals(1, outbox.size(), "提交时写的那一条");
+        assertEquals("SENT", outbox.get(0).getStatus());
+        assertEquals(1, sendOutbox.size(), "人工补偿时写的那一条");
+        assertEquals("SENT", sendOutbox.get(0).getStatus());
+        assertTrue(sendOutbox.get(0).getPayload().contains("\"recordId\":" + dead.getId()));
 
         // 6. 对账：一条通知、一条 SUCCESS 的记录。前面失败的那几次没有真正发到用户手上，这个手机号只收到 1 条
         assertReconciled();

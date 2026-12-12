@@ -10,6 +10,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -40,7 +41,7 @@ class RetentionCleanupJobTest {
         AtomicReference<String> threadUsed = new AtomicReference<>();
         when(retentionCleanupService.cleanup()).thenAnswer(invocation -> {
             threadUsed.set(Thread.currentThread().getName());
-            return new RetentionCleanupResult(LocalDateTime.now(), true, false, 0, 0, 0, 0);
+            return new RetentionCleanupResult(LocalDateTime.now(), true, false, List.of("接入服务", "发送服务"), List.of());
         });
         // 调用 job.cleanup() 的线程，就是平时跑定时任务的那条调度线程
         String schedulingThread = Thread.currentThread().getName();
@@ -57,7 +58,7 @@ class RetentionCleanupJobTest {
         // 第一次清理抛异常，第二次正常
         when(retentionCleanupService.cleanup())
                 .thenThrow(new IllegalStateException("数据库连不上"))
-                .thenReturn(new RetentionCleanupResult(LocalDateTime.now(), true, false, 0, 0, 0, 0));
+                .thenReturn(new RetentionCleanupResult(LocalDateTime.now(), true, false, List.of("接入服务", "发送服务"), List.of()));
 
         job.cleanup();
         job.cleanup();

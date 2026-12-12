@@ -2,14 +2,14 @@ package com.reliable.notify.sender.service.record;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.reliable.notify.test.IntegrationTestBase;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.OutboxMessageDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.OutboxMessageMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.dataobject.SendRecordLogDO;
+import com.reliable.notify.common.mq.OutboxPayload;
+import com.reliable.notify.sender.Messages;
+import com.reliable.notify.sender.dal.dataobject.SendOutboxMessageDO;
+import com.reliable.notify.sender.dal.mysql.SendOutboxMessageMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordLogMapper;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
@@ -32,9 +32,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 每一次抢占都会拿到一个号，改状态时要带上它。A 的号和 B 的号不一样，所以 A 迟到的写入会被拒绝
  */
 @Tag("mysql")
-// 只用到 MySQL：把后台任务关掉（间隔调到 1 小时），NameServer 指向一个没人监听的端口
+// 只用到 MySQL：把 SENDING 超时检查关掉（间隔调到 1 小时），NameServer 指向一个没人监听的端口。
+// 两个转发器的间隔在基类里已经调大了
 @SpringBootTest(properties = {
-        "notify.outbox.scan-interval-ms=3600000",
         "notify.send-record.stale-check-interval-ms=3600000",
         "rocketmq.name-server=127.0.0.1:19876"
 })
@@ -49,21 +49,17 @@ class SendRecordFencingTest extends IntegrationTestBase {
     @Resource
     private SendRecordLogMapper sendRecordLogMapper;
     @Resource
-    private OutboxMessageMapper outboxMessageMapper;
-    @Resource
-    private NotifyRequestMapper notifyRequestMapper;
+    private SendOutboxMessageMapper sendOutboxMessageMapper;
 
     @AfterEach
     void cleanTables() {
-        sendRecordLogMapper.delete(null);
-        sendRecordMapper.delete(null);
-        outboxMessageMapper.delete(null);
-        notifyRequestMapper.delete(null);
+        clearTables("send_record_log", "send_record", "send_outbox");
     }
 
     @Test
     void testLateFailureFromStuckThreadCannotResetTheNewAttempt() {
-        String requestId = insertRequest();
+        OutboxPayload message = message();
+        String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
 
         // 1. 线程 A 抢到发送权，去调用渠道，然后卡住了
@@ -71,7 +67,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         assertEquals(1, attemptOfA);
 
         // 2. 过了很久，超时任务认为 A 崩溃了：把记录重置成 PENDING
-        assertTrue(transitionService.resetStaleSending(record.getId(), 2));
+        assertTrue(transitionService.resetStaleSending(record.getId(), 2, message));
 
         // 3. 线程 B 重新投递，抢到发送权，开始发送。它拿到的号和 A 的不一样
         int attemptOfB = transitionService.markSending(record.getId(), requestId);
@@ -86,7 +82,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         SendRecordDO afterLateFailure = reload(record);
         assertEquals("SENDING", afterLateFailure.getStatus(), "A 迟到的失败不应该影响 B 的发送");
         assertEquals(attemptOfB, afterLateFailure.getAttempts());
-        // 也没有多写一条 outbox 消息：库里只有超时任务写的那一条
+        // 也没有多写一条 重新投递的消息：库里只有超时任务写的那一条
         assertEquals(1, outboxCount(requestId));
 
         // 5. B 发送成功，正常记录下来
@@ -101,10 +97,11 @@ class SendRecordFencingTest extends IntegrationTestBase {
 
     @Test
     void testLateSuccessFromStuckThreadIsIgnored() {
-        String requestId = insertRequest();
+        OutboxPayload message = message();
+        String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         int attemptOfA = transitionService.markSending(record.getId(), requestId);
-        transitionService.resetStaleSending(record.getId(), 2);
+        transitionService.resetStaleSending(record.getId(), 2, message);
         transitionService.markSending(record.getId(), requestId);
 
         // A 醒过来报告成功。B 还在发送，这条记录不能被 A 标成 SUCCESS
@@ -116,24 +113,25 @@ class SendRecordFencingTest extends IntegrationTestBase {
 
     @Test
     void testLateDeferralAndFilterFromStuckThreadAreRejected() {
-        String requestId = insertRequest();
+        OutboxPayload message = message();
+        String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         int attemptOfA = transitionService.markSending(record.getId(), requestId);
-        transitionService.resetStaleSending(record.getId(), 2);
+        transitionService.resetStaleSending(record.getId(), 2, message);
         transitionService.markSending(record.getId(), requestId);
         // 新的这一次发送开始之后的状态。A 迟到的写入不应该让它有任何变化
         SendRecordDO beforeLateWrites = reload(record);
 
-        // A 迟到的「推迟」和「拦下」同样写不进去：既不改状态，也不写延迟的 outbox 消息
-        transitionService.deferForRateLimit(record, attemptOfA, "渠道限流，没有发送", 1000);
-        transitionService.deferUntil(record, attemptOfA, "夜间屏蔽", LocalDateTime.now().plusHours(1));
+        // A 迟到的「推迟」和「拦下」同样写不进去：既不改状态，也不写延迟的 重新投递的消息
+        transitionService.deferForRateLimit(message, record, attemptOfA, "渠道限流，没有发送", 1000);
+        transitionService.deferUntil(message, record, attemptOfA, "夜间屏蔽", LocalDateTime.now().plusHours(1));
         transitionService.markFiltered(record.getId(), requestId, attemptOfA, "频次去重");
 
         SendRecordDO afterLateWrites = reload(record);
         assertEquals("SENDING", afterLateWrites.getStatus());
         assertEquals(0, afterLateWrites.getDeferCount());
         assertEquals(beforeLateWrites.getFailReason(), afterLateWrites.getFailReason(), "A 迟到的写入不应该改掉失败原因");
-        assertEquals(1, outboxCount(requestId), "只有超时任务写的那一条 outbox 消息");
+        assertEquals(1, outboxCount(requestId), "只有超时任务写的那一条 重新投递的消息");
     }
 
     @Test
@@ -141,11 +139,12 @@ class SendRecordFencingTest extends IntegrationTestBase {
         // 被推迟会把尝试次数减回去（被推迟的那次没有调用渠道），所以单看号码本身，下一条可能拿到和前面一样的号。
         // 栅栏在这种情况下仍然成立：推迟之后那个线程就结束了，不会再回来写状态。
         // 真正需要防的是「卡在渠道调用里、被超时任务重置」：那种情况下尝试次数不会退回去，新的号一定比旧的大
-        String requestId = insertRequest();
+        OutboxPayload message = message();
+        String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
 
         int first = transitionService.markSending(record.getId(), requestId);
-        transitionService.deferForRateLimit(record, first, "渠道限流，没有发送", 1000);
+        transitionService.deferForRateLimit(message, record, first, "渠道限流，没有发送", 1000);
         assertEquals(0, reload(record).getAttempts(), "推迟之后尝试次数退回去");
         assertEquals(1, reload(record).getDeferCount());
 
@@ -153,7 +152,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         assertEquals(first, second, "推迟之后的下一次抢占，号和上一次相同");
 
         // 卡在渠道调用里 → 超时任务重置 → 重新抢占：号一定变大，旧线程带着旧号回来就写不进去
-        transitionService.resetStaleSending(record.getId(), 2);
+        transitionService.resetStaleSending(record.getId(), 2, message);
         int afterReset = transitionService.markSending(record.getId(), requestId);
         assertTrue(afterReset > second, "被超时任务重置之后，新抢占拿到的号一定比旧的大");
     }
@@ -162,16 +161,13 @@ class SendRecordFencingTest extends IntegrationTestBase {
     // 辅助方法
     // ====================================
 
-    private String insertRequest() {
-        NotifyRequestDO request = new NotifyRequestDO();
-        request.setRequestId(java.util.UUID.randomUUID().toString().replace("-", ""));
-        request.setBizKey("fencing:" + request.getRequestId());
-        request.setTemplateCode("PATENT_FEE_DUE_SMS");
-        request.setChannel("SMS");
-        request.setReceivers("[\"" + PHONE + "\"]");
-        request.setParams("{\"patentName\":\"某种电池\",\"dueDate\":\"2027-01-10\"}");
-        notifyRequestMapper.insert(request);
-        return request.getRequestId();
+    /**
+     * 一条用初始短信模板发的通知，接收人是 PHONE
+     */
+    private static OutboxPayload message() {
+        String requestId = java.util.UUID.randomUUID().toString().replace("-", "");
+        return Messages.sms(requestId, "fencing:" + requestId, PHONE,
+                java.util.Map.of("patentName", "某种电池", "dueDate", "2027-01-10"));
     }
 
     private SendRecordDO reload(SendRecordDO record) {
@@ -179,8 +175,8 @@ class SendRecordFencingTest extends IntegrationTestBase {
     }
 
     private long outboxCount(String requestId) {
-        return outboxMessageMapper.selectCount(
-                Wrappers.lambdaQuery(OutboxMessageDO.class).eq(OutboxMessageDO::getRequestId, requestId)).longValue();
+        return sendOutboxMessageMapper.selectCount(
+                Wrappers.lambdaQuery(SendOutboxMessageDO.class).eq(SendOutboxMessageDO::getRequestId, requestId)).longValue();
     }
 
     private List<String> toStatuses(Long recordId) {

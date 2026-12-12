@@ -10,11 +10,21 @@ spring:
     # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
     # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            # 服务之间调用的超时。连接 1 秒、读 5 秒：对方卡住不响应时，这里的线程最多等这么久，不会一直挂着
+            connect-timeout: 1000
+            read-timeout: 5000
   datasource:
     # 时区的说明见 notify-api 的 application.yml（连接串和那边一样）
     url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
-    username: notify
-    password: notify
+    # 这个服务自己的数据库账号：只对 send_record、send_record_log、send_outbox 有权限，别的表一执行就会被数据库拒绝。
+    # 账号是 sql/03_accounts.sql 建的，密码是本地开发用的默认值
+    username: notify_sender
+    password: notify_sender
     hikari:
       # 单体时接口、转发器、消费线程共用一个 30 个连接的池，拆分后这个值原样带过来了，没有重新调过。
       # 消费一条消息要提交 4 次事务，20 个消费线程都在这个服务里，所以这 30 个连接现在只给它们用
@@ -47,14 +57,25 @@ mybatis-plus:
 rocketmq:
   name-server: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:${ROCKETMQ_NAMESRV_PORT:9876}}
   producer:
-    # 发送服务目前不发消息，这个组配着是为了 RocketMQTemplate 能创建出来
+    # 发送服务自己的转发器用这个组：把被推迟、人工补偿、超时重发的消息重新投递到 Topic
     group: notify-sender-producer
     send-message-timeout: 3000
     retry-times-when-send-failed: 1
 
 notify:
-  # 通知消息所在的 Topic，要和 notify-api 里的一致
+  # 通知消息所在的 Topic，要和 notify-api 里的一致。接入服务最初投递的和这里重新投递的进的是同一个 Topic
   topic: notify-send-topic
+  clients:
+    # 接入服务的地址。人工补偿和 SENDING 超时重发时，要通过它取回这条通知的内容（通知请求和模板归接入服务）
+    api-url: http://127.0.0.1:${API_PORT:9101}
+  # 发送服务自己的本地消息表 send_outbox 的转发器。被渠道限流、被夜间屏蔽推迟的消息，人工补偿、SENDING 超时重发的消息
+  # 都写在这张表里，由它投递到 RocketMQ。参数的含义和接入服务的 notify.outbox 一样
+  send-outbox:
+    enabled: true
+    scan-interval-ms: 100
+    batch-size: 500
+    backoff-base-seconds: 1
+    backoff-max-seconds: 30
   # NotifyConsumer 的消费组。死信 Topic 的名字是「%DLQ% + 消费组名」，所以改名要小心
   consumer-group: notify_consumer_group
   # 死信消费者自己的消费组，必须和上面不是一个组
@@ -114,4 +135,4 @@ springdoc:
 
 logging:
   level:
-    com.reliable.notify.common.dal.mysql: debug
+    com.reliable.notify.sender.dal.mysql: debug

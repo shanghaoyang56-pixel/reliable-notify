@@ -22,15 +22,16 @@ public final class MySqlServer {
     private MySqlServer() {
         container = new MySQLContainer<>("mysql:8.0")
                 .withDatabaseName("notify")
-                // 和 compose 里一样的账号
-                .withUsername("notify").withPassword("notify")
                 // 让容器里的时间是北京时间（compose 里是用 --default-time-zone=+08:00 设的）
                 .withEnv("TZ", "Asia/Shanghai")
-                // 数据卷是空的时候（第一次启动），MySQL 会按文件名顺序自动执行这两个脚本：建表、灌初始模板
+                // 数据卷是空的时候（第一次启动），MySQL 会按文件名顺序自动执行这三个脚本：建表、灌初始模板、建各个服务的账号。
+                // 应用连库用的是各个服务自己的账号（和 compose 环境一样），所以账号必须由脚本建出来
                 .withCopyFileToContainer(
                         MountableFile.forHostPath(RepoRoot.path("sql/01_schema.sql")), "/docker-entrypoint-initdb.d/01_schema.sql")
                 .withCopyFileToContainer(
-                        MountableFile.forHostPath(RepoRoot.path("sql/02_init_data.sql")), "/docker-entrypoint-initdb.d/02_init_data.sql");
+                        MountableFile.forHostPath(RepoRoot.path("sql/02_init_data.sql")), "/docker-entrypoint-initdb.d/02_init_data.sql")
+                .withCopyFileToContainer(
+                        MountableFile.forHostPath(RepoRoot.path("sql/03_accounts.sql")), "/docker-entrypoint-initdb.d/03_accounts.sql");
         container.start();
     }
 

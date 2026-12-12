@@ -1,7 +1,6 @@
 package com.reliable.notify.sender.service.dedup;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RScript;
@@ -94,15 +93,17 @@ public class FrequencyDeduper {
     /**
      * 为一次发送占名额
      *
-     * @param recordId 发送记录的 ID。同一条记录不论重试多少次，在这个窗口里都只占一个名额
+     * @param templateCode 模板编码。Redis 里的 key 由它和接收人组成
+     * @param dedupRule    模板的频次规则（JSON），就是模板表里的 dedup_rule 那一列的内容，提交时放进了消息体；为空表示不去重
+     * @param recordId     发送记录的 ID。同一条记录不论重试多少次，在这个窗口里都只占一个名额
      * @return 没有被放行时，reason() 里是写给发送记录的原因；被放行且占了名额的，发送失败后要调用 release()
      */
-    public DedupTicket reserve(NotifyTemplateDO template, String receiver, Long recordId) {
-        DedupRule rule = parseRule(template);
+    public DedupTicket reserve(String templateCode, String dedupRule, String receiver, Long recordId) {
+        DedupRule rule = parseRule(templateCode, dedupRule);
         if (rule == null) {
             return DedupTicket.pass();
         }
-        String key = key(template.getCode(), receiver);
+        String key = key(templateCode, receiver);
         String member = String.valueOf(recordId);
         try {
             Long reserved = script().eval(RScript.Mode.READ_WRITE, RESERVE_SCRIPT,
@@ -117,7 +118,7 @@ public class FrequencyDeduper {
         } catch (RedisException ex) {
             // Redis 不可用：放行。频次去重是为了少打扰用户，不该因为它自己出故障让通知发不出去
             log.warn("[reserve][Redis 不可用，这次不做频次去重。模板: {}，接收人: {}。原因: {}]",
-                    template.getCode(), receiver, ex.toString());
+                    templateCode, receiver, ex.toString());
             return DedupTicket.pass();
         }
     }
@@ -135,19 +136,19 @@ public class FrequencyDeduper {
     /**
      * @return 模板的频次规则；没配、或者配得不合法时返回 null（也就是不去重）
      */
-    private DedupRule parseRule(NotifyTemplateDO template) {
-        if (template == null || template.getDedupRule() == null || template.getDedupRule().isBlank()) {
+    private DedupRule parseRule(String templateCode, String dedupRule) {
+        if (dedupRule == null || dedupRule.isBlank()) {
             return null;
         }
         try {
-            DedupRule rule = objectMapper.readValue(template.getDedupRule(), DedupRule.class);
+            DedupRule rule = objectMapper.readValue(dedupRule, DedupRule.class);
             if (rule.windowMinutes() <= 0 || rule.maxCount() <= 0) {
                 throw new IllegalArgumentException("windowMinutes 和 maxCount 都必须大于 0");
             }
             return rule;
         } catch (Exception ex) {
             // 规则写坏了：宁可多发，也不能因为一条错误的规则把通知全部拦下
-            log.warn("[parseRule][模板 {} 的 dedup_rule 不合法，按不去重处理：{}]", template.getCode(), template.getDedupRule());
+            log.warn("[parseRule][模板 {} 的 dedup_rule 不合法，按不去重处理：{}]", templateCode, dedupRule);
             return null;
         }
     }

@@ -1,25 +1,17 @@
 package com.reliable.notify.sender.service.record;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.reliable.notify.common.Channel;
 import com.reliable.notify.sender.channel.ChannelHandler;
 import com.reliable.notify.sender.channel.InvalidReceiverException;
 import com.reliable.notify.sender.channel.SendMessage;
 import com.reliable.notify.common.ErrorCode;
 import com.reliable.notify.common.ServiceException;
-import com.reliable.notify.common.dal.dataobject.NotifyRequestDO;
-import com.reliable.notify.common.dal.dataobject.NotifyTemplateDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordDO;
-import com.reliable.notify.common.dal.dataobject.SendRecordLogDO;
-import com.reliable.notify.common.dal.mysql.NotifyRequestMapper;
-import com.reliable.notify.common.dal.mysql.NotifyTemplateMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordLogMapper;
-import com.reliable.notify.common.dal.mysql.SendRecordMapper;
-import com.reliable.notify.common.notify.NotifyRequestJsonParser;
+import com.reliable.notify.sender.dal.dataobject.SendRecordDO;
+import com.reliable.notify.sender.dal.mysql.SendRecordMapper;
 import com.reliable.notify.sender.service.dedup.DedupTicket;
 import com.reliable.notify.sender.service.dedup.FrequencyDeduper;
+import com.reliable.notify.sender.service.internal.NotifyApiGateway;
 import com.reliable.notify.common.mq.OutboxPayload;
-import com.reliable.notify.common.outbox.OutboxWriter;
 import com.reliable.notify.sender.service.quiet.QuietHours;
 import com.reliable.notify.sender.service.ratelimit.ChannelRateLimiter;
 import com.reliable.notify.sender.service.template.TemplateRenderer;
@@ -30,6 +22,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.net.SocketTimeoutException;
@@ -46,7 +39,6 @@ import static com.reliable.notify.sender.service.record.SendRecordStatus.SUCCESS
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -63,7 +55,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 消费状态机的单元测试：Mapper 和 TransitionService 全部 Mock。
+ * 消费状态机的单元测试：Mapper、TransitionService、和接入服务打交道的那一层（NotifyApiGateway）全部 Mock。
+ * 消费要用的数据都在消息体里，由下面 givenRequest / givenTemplate 两个方法来造。
  * 验证的是「什么情况下发、什么情况下跳过、失败了往哪个状态走、要不要让 RocketMQ 重试」这些判断
  */
 @ExtendWith(MockitoExtension.class)
@@ -83,13 +76,7 @@ class SendRecordServiceImplTest {
     @Mock
     private SendRecordMapper sendRecordMapper;
     @Mock
-    private SendRecordLogMapper sendRecordLogMapper;
-    @Mock
-    private NotifyRequestMapper notifyRequestMapper;
-    @Mock
-    private NotifyTemplateMapper notifyTemplateMapper;
-    @Mock
-    private OutboxWriter outboxWriter;
+    private NotifyApiGateway notifyApi;
     @Mock
     private SendRecordTransitionService transitionService;
     @Mock
@@ -103,28 +90,26 @@ class SendRecordServiceImplTest {
 
     private SendRecordServiceImpl sendRecordService;
 
+    private List<String> receivers;
+    private Map<String, Object> params;
+    private OutboxPayload.Template template;
+
     @BeforeEach
     void setUp() {
         when(emailHandler.channel()).thenReturn(Channel.EMAIL);
         sendRecordService = new SendRecordServiceImpl(List.of(emailHandler));
         ReflectionTestUtils.setField(sendRecordService, "sendRecordMapper", sendRecordMapper);
-        ReflectionTestUtils.setField(sendRecordService, "sendRecordLogMapper", sendRecordLogMapper);
-        ReflectionTestUtils.setField(sendRecordService, "notifyRequestMapper", notifyRequestMapper);
-        ReflectionTestUtils.setField(sendRecordService, "notifyTemplateMapper", notifyTemplateMapper);
-        ReflectionTestUtils.setField(sendRecordService, "outboxWriter", outboxWriter);
+        ReflectionTestUtils.setField(sendRecordService, "notifyApiGateway", notifyApi);
         ReflectionTestUtils.setField(sendRecordService, "transitionService", transitionService);
         ReflectionTestUtils.setField(sendRecordService, "templateRenderer", new TemplateRenderer());
         ReflectionTestUtils.setField(sendRecordService, "errorClassifier", new ChannelErrorClassifier());
-        NotifyRequestJsonParser requestJsonParser = new NotifyRequestJsonParser();
-        ReflectionTestUtils.setField(requestJsonParser, "objectMapper", new ObjectMapper());
-        ReflectionTestUtils.setField(sendRecordService, "requestJsonParser", requestJsonParser);
         ReflectionTestUtils.setField(sendRecordService, "quietHours", quietHours);
         ReflectionTestUtils.setField(sendRecordService, "frequencyDeduper", frequencyDeduper);
         ReflectionTestUtils.setField(sendRecordService, "rateLimiter", rateLimiter);
 
         // 发送前的三道检查默认都放行。很多用例走不到其中某一道，所以声明成宽松的桩，不然 Mockito 会报「多余的桩」
-        lenient().when(quietHours.shouldDefer(any())).thenReturn(Optional.empty());
-        lenient().when(frequencyDeduper.reserve(any(), any(), any())).thenReturn(DedupTicket.pass());
+        lenient().when(quietHours.shouldDefer(anyBoolean())).thenReturn(Optional.empty());
+        lenient().when(frequencyDeduper.reserve(any(), any(), any(), any())).thenReturn(DedupTicket.pass());
         lenient().when(rateLimiter.tryAcquire(any())).thenReturn(true);
     }
 
@@ -139,7 +124,7 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        sendRecordService.consume(payload());
 
         // 渲染好了再交给渠道处理器
         ArgumentCaptor<SendMessage> messageCaptor = ArgumentCaptor.forClass(SendMessage.class);
@@ -151,7 +136,7 @@ class SendRecordServiceImplTest {
         verify(transitionService).markSuccess(RECORD_ID, REQUEST_ID, ATTEMPT);
         verify(transitionService, never()).markFailure(anyLong(), anyString(), anyInt(), anyBoolean(), anyString());
         // 频次名额是按发送记录的 ID 占的
-        verify(frequencyDeduper).reserve(any(), eq(RECEIVER), eq(RECORD_ID));
+        verify(frequencyDeduper).reserve(eq(TEMPLATE_CODE), any(), eq(RECEIVER), eq(RECORD_ID));
     }
 
     @Test
@@ -163,7 +148,7 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, 4);
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        sendRecordService.consume(payload());
 
         verify(transitionService).markSuccess(RECORD_ID, REQUEST_ID, 4);
     }
@@ -175,7 +160,7 @@ class SendRecordServiceImplTest {
         givenTemplate("标题", "正文");
         givenExistingRecord(record(RECORD_ID, SUCCESS));
 
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         assertNeverSent();
         verify(transitionService, never()).markSending(anyLong(), anyString());
@@ -189,7 +174,7 @@ class SendRecordServiceImplTest {
             givenTemplate("标题", "正文");
             givenExistingRecord(record(RECORD_ID, status));
 
-            sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+            sendRecordService.consume(payload());
         }
 
         assertNeverSent();
@@ -203,7 +188,7 @@ class SendRecordServiceImplTest {
         // PENDING → SENDING 的条件更新影响了 0 行：别的线程刚好抢先了
         when(transitionService.markSending(RECORD_ID, REQUEST_ID)).thenReturn(null);
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        sendRecordService.consume(payload());
 
         assertNeverSent();
         verify(transitionService, never()).markSuccess(anyLong(), anyString(), anyInt());
@@ -221,7 +206,7 @@ class SendRecordServiceImplTest {
         when(sendRecordMapper.selectOne(any())).thenReturn(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        sendRecordService.consume(payload());
 
         verify(emailHandler).send(any());
     }
@@ -235,7 +220,7 @@ class SendRecordServiceImplTest {
         doThrow(new RuntimeException("发送失败", new SocketTimeoutException("Read timed out"))).when(emailHandler).send(any());
 
         // 抛异常 = 让 RocketMQ 重新投递
-        assertThrows(RetryableSendException.class, () -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertThrows(RetryableSendException.class, () -> sendRecordService.consume(payload()));
 
         verify(transitionService).markFailure(RECORD_ID, REQUEST_ID, ATTEMPT, true, "SocketTimeoutException：Read timed out");
         verify(transitionService, never()).markSuccess(anyLong(), anyString(), anyInt());
@@ -250,7 +235,7 @@ class SendRecordServiceImplTest {
         doThrow(new InvalidReceiverException("邮箱地址不合法：not-an-email")).when(emailHandler).send(any());
 
         // 不抛异常 = 确认消费，不浪费重试次数
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         verify(transitionService).markFailure(RECORD_ID, REQUEST_ID, ATTEMPT, false,
                 "InvalidReceiverException：邮箱地址不合法：not-an-email");
@@ -264,24 +249,11 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
 
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         // 渲染就失败了，根本没走到渠道
         assertNeverSent();
         verify(transitionService).markFailure(RECORD_ID, REQUEST_ID, ATTEMPT, false, "TemplateRenderException：模板变量缺失：dueDate");
-    }
-
-    @Test
-    public void testConsumeMissingTemplateMarksFailed() {
-        givenRequest(List.of(RECEIVER), Map.of());
-        when(notifyTemplateMapper.selectOne(any())).thenReturn(null);
-        givenExistingRecord(record(RECORD_ID, PENDING));
-        givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
-
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
-
-        verify(transitionService).markFailure(RECORD_ID, REQUEST_ID, ATTEMPT, false,
-                "ChannelSendException：模板不存在：" + TEMPLATE_CODE);
     }
 
     @Test
@@ -304,7 +276,7 @@ class SendRecordServiceImplTest {
             return null;
         }).when(emailHandler).send(any());
 
-        assertThrows(RetryableSendException.class, () -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertThrows(RetryableSendException.class, () -> sendRecordService.consume(payload()));
 
         verify(transitionService).markSuccess(1L, REQUEST_ID, ATTEMPT);
         verify(transitionService).markFailure(eq(2L), eq(REQUEST_ID), eq(ATTEMPT), eq(true), anyString());
@@ -319,7 +291,7 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING, "b@example.com"));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY, RECORD_ID));
+        sendRecordService.consume(payload().forRecord(RECORD_ID));
 
         // 只处理了 b，没有碰 a
         verify(transitionService, never()).createPendingRecord(REQUEST_ID, "EMAIL", "a@example.com");
@@ -327,13 +299,56 @@ class SendRecordServiceImplTest {
     }
 
     @Test
-    public void testConsumeRequestNotFoundIsDropped() {
-        when(notifyRequestMapper.selectOne(any())).thenReturn(null);
+    public void testConsumeOldFormatMessageIsCompletedByAskingTheApi() {
+        // 拆分之前提交的消息体不带内容。发送服务向接入服务取回完整的消息体之后照常发送，升级那一刻在路上的消息不丢
+        givenRequest(List.of(RECEIVER), Map.of("name", "张三"));
+        givenTemplate("您好 ${name}", "正文");
+        givenExistingRecord(record(RECORD_ID, PENDING));
+        givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
+        when(notifyApi.payloadOf(REQUEST_ID)).thenReturn(payload());
 
-        // 找不到请求，重试也没有意义：不抛异常，直接确认消费
+        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+
+        verify(emailHandler).send(argThat(m -> "您好 张三".equals(m.title())));
+        verify(transitionService).markSuccess(RECORD_ID, REQUEST_ID, ATTEMPT);
+    }
+
+    @Test
+    public void testConsumeOldFormatMessageThatTargetsOneRecordKeepsTargettingIt() {
+        // 被推迟之后重新投递的旧格式消息带着 recordId。补全之后仍然只针对那一条记录
+        givenRequest(List.of("a@example.com", "b@example.com"), Map.of());
+        givenTemplate("标题", "正文");
+        when(sendRecordMapper.selectById(RECORD_ID)).thenReturn(record(RECORD_ID, PENDING, "b@example.com"));
+        givenExistingRecord(record(RECORD_ID, PENDING, "b@example.com"));
+        givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
+        when(notifyApi.payloadOf(REQUEST_ID)).thenReturn(payload());
+
+        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY, RECORD_ID));
+
+        verify(transitionService, never()).createPendingRecord(REQUEST_ID, "EMAIL", "a@example.com");
+        verify(emailHandler).send(argThat(m -> "b@example.com".equals(m.receiver())));
+    }
+
+    @Test
+    public void testConsumeOldFormatMessageIsDroppedWhenTheApiHasNoSuchRequest() {
+        // 接入服务说「没有这个请求」，重试也没有意义：不抛异常，直接确认消费
+        when(notifyApi.payloadOf(REQUEST_ID)).thenThrow(new ServiceException(ErrorCode.NOT_FOUND, "通知请求不存在"));
+
         assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
 
         assertNeverSent();
+        verifyNoInteractions(transitionService);
+    }
+
+    @Test
+    public void testConsumeOldFormatMessageIsRetriedWhenTheApiIsDown() {
+        // 接入服务连不上：抛异常让 RocketMQ 稍后重新投递，不能当成「请求不存在」丢掉
+        when(notifyApi.payloadOf(REQUEST_ID)).thenThrow(new ResourceAccessException("I/O error"));
+
+        ServiceException ex = assertThrows(ServiceException.class,
+                () -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+
+        assertEquals(ErrorCode.UPSTREAM_UNAVAILABLE.getCode(), ex.getCode());
         verifyNoInteractions(transitionService);
     }
 
@@ -348,14 +363,14 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
         LocalDateTime until = LocalDateTime.of(2026, 12, 11, 8, 0);
-        when(quietHours.shouldDefer(any())).thenReturn(Optional.of(until));
+        when(quietHours.shouldDefer(anyBoolean())).thenReturn(Optional.of(until));
         when(quietHours.reason()).thenReturn("夜间屏蔽");
 
         // 不抛异常 = 确认消费。这条消息由延迟的 outbox 消息带回来，不需要 RocketMQ 重试
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         assertNeverSent();
-        verify(transitionService).deferUntil(argThat(r -> RECORD_ID.equals(r.getId())), eq(ATTEMPT), eq("夜间屏蔽"), eq(until));
+        verify(transitionService).deferUntil(eq(payload()), argThat(r -> RECORD_ID.equals(r.getId())), eq(ATTEMPT), eq("夜间屏蔽"), eq(until));
         verify(transitionService, never()).markSuccess(anyLong(), anyString(), anyInt());
         // 推迟的消息不走后面的检查：不占频次名额，也不取限流令牌
         verifyNoInteractions(frequencyDeduper, rateLimiter);
@@ -367,11 +382,11 @@ class SendRecordServiceImplTest {
         givenTemplate("标题", "正文");
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
-        when(frequencyDeduper.reserve(any(), eq(RECEIVER), eq(RECORD_ID)))
+        when(frequencyDeduper.reserve(eq(TEMPLATE_CODE), any(), eq(RECEIVER), eq(RECORD_ID)))
                 .thenReturn(DedupTicket.block("频次去重：同一接收人在 1440 分钟内最多发 3 条，已达到上限"));
 
         // 不抛异常 = 确认消费。超过频次上限是正常结果，不该让 RocketMQ 重试
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         assertNeverSent();
         verify(transitionService).markFiltered(RECORD_ID, REQUEST_ID, ATTEMPT,
@@ -388,19 +403,19 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
         AtomicInteger releases = new AtomicInteger();
-        when(frequencyDeduper.reserve(any(), any(), any())).thenReturn(DedupTicket.reserved(releases::incrementAndGet));
+        when(frequencyDeduper.reserve(any(), any(), any(), any())).thenReturn(DedupTicket.reserved(releases::incrementAndGet));
         when(rateLimiter.tryAcquire(Channel.EMAIL)).thenReturn(false);
         when(rateLimiter.describeRule(Channel.EMAIL)).thenReturn("每 1000 毫秒最多 20 条");
         // 这条记录之前没被推迟过，所以这是第 1 次
         when(rateLimiter.nextDeferDelayMs(1)).thenReturn(1500L);
 
         // 不抛异常 = 确认消费。被限流不是发送失败，不占 RocketMQ 的重试次数
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         assertNeverSent();
-        // 记录退回 PENDING，并写了一条 1500 毫秒后投递的 outbox 消息
+        // 记录退回 PENDING，并写了一条 1500 毫秒后投递的重新投递消息（带着这条通知的消息体，不用再去取）
         ArgumentCaptor<SendRecordDO> recordCaptor = ArgumentCaptor.forClass(SendRecordDO.class);
-        verify(transitionService).deferForRateLimit(recordCaptor.capture(), eq(ATTEMPT),
+        verify(transitionService).deferForRateLimit(eq(payload()), recordCaptor.capture(), eq(ATTEMPT),
                 eq("渠道限流（每 1000 毫秒最多 20 条），没有发送"), eq(1500L));
         assertEquals(RECORD_ID, recordCaptor.getValue().getId());
         verify(transitionService, never()).markFailure(anyLong(), anyString(), anyInt(), anyBoolean(), anyString());
@@ -420,11 +435,11 @@ class SendRecordServiceImplTest {
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
         when(rateLimiter.tryAcquire(Channel.EMAIL)).thenReturn(false);
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        sendRecordService.consume(payload());
 
         // 等待时间按「第 3 次被推迟」算：越是反复被推迟，等得越久
         verify(rateLimiter).nextDeferDelayMs(3);
-        verify(transitionService).deferForRateLimit(any(), anyInt(), anyString(), anyLong());
+        verify(transitionService).deferForRateLimit(any(), any(), anyInt(), anyString(), anyLong());
     }
 
     @Test
@@ -434,10 +449,10 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
         AtomicInteger releases = new AtomicInteger();
-        when(frequencyDeduper.reserve(any(), any(), any())).thenReturn(DedupTicket.reserved(releases::incrementAndGet));
+        when(frequencyDeduper.reserve(any(), any(), any(), any())).thenReturn(DedupTicket.reserved(releases::incrementAndGet));
         doThrow(new InvalidReceiverException("邮箱地址不合法")).when(emailHandler).send(any());
 
-        assertDoesNotThrow(() -> sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY)));
+        assertDoesNotThrow(() -> sendRecordService.consume(payload()));
 
         // 没发出去，名额还回去。不然同一条通知每重试一次就吃掉一个名额，重试几次就会被误判成「发得太频繁」
         assertEquals(1, releases.get());
@@ -450,9 +465,9 @@ class SendRecordServiceImplTest {
         givenExistingRecord(record(RECORD_ID, PENDING));
         givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
         AtomicInteger releases = new AtomicInteger();
-        when(frequencyDeduper.reserve(any(), any(), any())).thenReturn(DedupTicket.reserved(releases::incrementAndGet));
+        when(frequencyDeduper.reserve(any(), any(), any(), any())).thenReturn(DedupTicket.reserved(releases::incrementAndGet));
 
-        sendRecordService.consume(new OutboxPayload(REQUEST_ID, BIZ_KEY));
+        sendRecordService.consume(payload());
 
         verify(emailHandler).send(any());
         // 发出去了，这个名额就是这个窗口内实实在在的一次发送，不还
@@ -489,29 +504,27 @@ class SendRecordServiceImplTest {
     public void testRetryDeadRecord() {
         when(sendRecordMapper.selectById(RECORD_ID)).thenReturn(record(RECORD_ID, DEAD));
         givenRequest(List.of(RECEIVER), Map.of());
-        when(sendRecordMapper.casStatus(RECORD_ID, "DEAD", "PENDING", "")).thenReturn(1);
+        givenTemplate("标题", "正文");
+        // 这条通知的内容在接入服务那里
+        when(notifyApi.payloadOf(REQUEST_ID)).thenReturn(payload());
 
         sendRecordService.retryDeadRecord(RECORD_ID);
 
-        // 状态变更日志 + 重新写 outbox（只针对这一条记录）
-        ArgumentCaptor<SendRecordLogDO> logCaptor = ArgumentCaptor.forClass(SendRecordLogDO.class);
-        verify(sendRecordLogMapper).insert(logCaptor.capture());
-        assertEquals("DEAD", logCaptor.getValue().getFromStatus());
-        assertEquals("PENDING", logCaptor.getValue().getToStatus());
-        assertTrue(logCaptor.getValue().getDetail().contains("人工补偿"));
-        verify(outboxWriter).insert(REQUEST_ID, BIZ_KEY, RECORD_ID);
+        // DEAD → PENDING 和写重新投递的消息在同一个本地事务里，由 transitionService 完成。
+        // 消息体是从接入服务取回来的那一份，只针对这一条记录
+        verify(transitionService).retryDead(argThat(r -> RECORD_ID.equals(r.getId())), eq(payload()));
     }
 
     @Test
     public void testRetryRejectsRecordThatIsNotDead() {
         // 正在发送的记录不能补偿，否则会重复发送
         when(sendRecordMapper.selectById(RECORD_ID)).thenReturn(record(RECORD_ID, SENDING));
-        when(sendRecordMapper.casStatus(RECORD_ID, "DEAD", "PENDING", "")).thenReturn(0);
+        when(notifyApi.payloadOf(REQUEST_ID)).thenReturn(payload());
+        doThrow(new ServiceException(ErrorCode.STATE_CONFLICT)).when(transitionService).retryDead(any(), any());
 
         ServiceException ex = assertThrows(ServiceException.class, () -> sendRecordService.retryDeadRecord(RECORD_ID));
 
         assertEquals(ErrorCode.STATE_CONFLICT.getCode(), ex.getCode());
-        verifyNoInteractions(outboxWriter, sendRecordLogMapper);
     }
 
     @Test
@@ -521,6 +534,32 @@ class SendRecordServiceImplTest {
         ServiceException ex = assertThrows(ServiceException.class, () -> sendRecordService.retryDeadRecord(RECORD_ID));
 
         assertEquals(ErrorCode.NOT_FOUND.getCode(), ex.getCode());
+        // 记录都不存在，不用去接入服务取任何东西
+        verifyNoInteractions(notifyApi, transitionService);
+    }
+
+    @Test
+    public void testRetryAnswers503WhenTheApiIsDown() {
+        when(sendRecordMapper.selectById(RECORD_ID)).thenReturn(record(RECORD_ID, DEAD));
+        when(notifyApi.payloadOf(REQUEST_ID)).thenThrow(new ResourceAccessException("I/O error"));
+
+        ServiceException ex = assertThrows(ServiceException.class, () -> sendRecordService.retryDeadRecord(RECORD_ID));
+
+        // 是「暂时不可用」，不是「这条记录不能补偿」：调用方知道该稍后重试
+        assertEquals(ErrorCode.UPSTREAM_UNAVAILABLE.getCode(), ex.getCode());
+        // 没取到内容就不动记录
+        verifyNoInteractions(transitionService);
+    }
+
+    @Test
+    public void testRetryAnswers404WhenTheApiHasNoSuchRequest() {
+        when(sendRecordMapper.selectById(RECORD_ID)).thenReturn(record(RECORD_ID, DEAD));
+        when(notifyApi.payloadOf(REQUEST_ID)).thenThrow(new ServiceException(ErrorCode.NOT_FOUND, "通知请求不存在"));
+
+        ServiceException ex = assertThrows(ServiceException.class, () -> sendRecordService.retryDeadRecord(RECORD_ID));
+
+        assertEquals(ErrorCode.NOT_FOUND.getCode(), ex.getCode());
+        verifyNoInteractions(transitionService);
     }
 
     // ====================================
@@ -530,41 +569,70 @@ class SendRecordServiceImplTest {
     @Test
     public void testResetStaleSending() {
         when(sendRecordMapper.selectStaleSendingIds(2, 100)).thenReturn(List.of(1L, 2L, 3L));
-        when(transitionService.resetStaleSending(1L, 2)).thenReturn(true);
-        when(transitionService.resetStaleSending(2L, 2)).thenReturn(false);
-        when(transitionService.resetStaleSending(3L, 2)).thenReturn(true);
+        when(sendRecordMapper.selectById(1L)).thenReturn(record(1L, SENDING));
+        when(sendRecordMapper.selectById(2L)).thenReturn(record(2L, SENDING));
+        when(sendRecordMapper.selectById(3L)).thenReturn(record(3L, SENDING));
+        // 三条记录都属于同一个请求
+        when(notifyApi.payloadOf(REQUEST_ID)).thenReturn(payload());
+        when(transitionService.resetStaleSending(eq(1L), eq(2), any())).thenReturn(true);
+        when(transitionService.resetStaleSending(eq(2L), eq(2), any())).thenReturn(false);
+        when(transitionService.resetStaleSending(eq(3L), eq(2), any())).thenReturn(true);
 
         // 第二条在重置前刚好变成了别的状态，所以只算重置了两条
         assertEquals(2, sendRecordService.resetStaleSending(2));
+        // 同一个请求只向接入服务取了一次内容
+        verify(notifyApi).payloadOf(REQUEST_ID);
+        // 传给 transitionService 的是完整的消息体，由它负责改成只针对那一条记录
+        verify(transitionService).resetStaleSending(eq(3L), eq(2), eq(payload()));
+    }
+
+    @Test
+    public void testStaleRecordIsLeftAloneWhenItsContentCannotBeFetched() {
+        // 三条记录分属三个请求，第二条的内容取不回来（接入服务不可用）：跳过它，继续处理第三条。
+        // 第二条还是 SENDING，下一轮还会被查出来，不会漏
+        SendRecordDO first = record(1L, SENDING);
+        first.setRequestId("req-a");
+        SendRecordDO second = record(2L, SENDING);
+        second.setRequestId("req-b");
+        SendRecordDO third = record(3L, SENDING);
+        third.setRequestId("req-c");
+        when(sendRecordMapper.selectStaleSendingIds(2, 100)).thenReturn(List.of(1L, 2L, 3L));
+        when(sendRecordMapper.selectById(1L)).thenReturn(first);
+        when(sendRecordMapper.selectById(2L)).thenReturn(second);
+        when(sendRecordMapper.selectById(3L)).thenReturn(third);
+        givenRequest(List.of(RECEIVER), Map.of());
+        givenTemplate("标题", "正文");
+        when(notifyApi.payloadOf("req-a")).thenReturn(payload());
+        when(notifyApi.payloadOf("req-b")).thenThrow(new ResourceAccessException("I/O error"));
+        when(notifyApi.payloadOf("req-c")).thenReturn(payload());
+        when(transitionService.resetStaleSending(eq(1L), eq(2), any())).thenReturn(true);
+        when(transitionService.resetStaleSending(eq(3L), eq(2), any())).thenReturn(true);
+
+        // 不抛异常：定时任务不会因为接入服务暂时不可用而中断
+        assertEquals(2, sendRecordService.resetStaleSending(2));
+        verify(transitionService, never()).resetStaleSending(eq(2L), anyInt(), any());
     }
 
     // ====================================
     // 辅助方法
     // ====================================
 
+    /** 消息里的接收人和模板变量（单体时是 notify_request 表里的两列 JSON） */
     private void givenRequest(List<String> receivers, Map<String, Object> params) {
-        NotifyRequestDO request = new NotifyRequestDO();
-        request.setRequestId(REQUEST_ID);
-        request.setBizKey(BIZ_KEY);
-        request.setTemplateCode(TEMPLATE_CODE);
-        request.setChannel("EMAIL");
-        try {
-            ObjectMapper objectMapper = new ObjectMapper();
-            request.setReceivers(objectMapper.writeValueAsString(receivers));
-            request.setParams(objectMapper.writeValueAsString(params));
-        } catch (Exception ex) {
-            throw new IllegalStateException(ex);
-        }
-        when(notifyRequestMapper.selectOne(any())).thenReturn(request);
+        this.receivers = receivers;
+        this.params = params;
     }
 
+    /** 消息里的模板快照（单体时是消费那一刻从 notify_template 表里读的） */
     private void givenTemplate(String title, String content) {
-        NotifyTemplateDO template = new NotifyTemplateDO();
-        template.setCode(TEMPLATE_CODE);
-        template.setChannel("EMAIL");
-        template.setTitle(title);
-        template.setContent(content);
-        when(notifyTemplateMapper.selectOne(any())).thenReturn(template);
+        this.template = new OutboxPayload.Template(title, content, false, null);
+    }
+
+    /**
+     * 接入服务投递过来的那条消息：带发送所需的全部数据
+     */
+    private OutboxPayload payload() {
+        return new OutboxPayload(REQUEST_ID, BIZ_KEY, null, "EMAIL", TEMPLATE_CODE, receivers, params, template);
     }
 
     /** 让「插入 PENDING 记录」这一步返回指定的记录，相当于这条消息之前投递过 */
