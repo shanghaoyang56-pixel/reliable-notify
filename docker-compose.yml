@@ -3,7 +3,9 @@
 #   启动：docker compose up -d        查看：docker compose ps        停止并清空容器：docker compose down
 #   彻底重来（连数据一起删）：docker compose down -v
 #
-# 这里只有中间件。应用本身在宿主机上启动：mvn spring-boot:run
+# 这里只有中间件。四个服务（网关、接入、发送、定时）本身在宿主机上启动，入口是网关，见 README「快速开始」：
+#     mvn -DskipTests package
+#     java -jar notify-gateway/target/notify-gateway-0.1.0-SNAPSHOT.jar   （另外三个同理，各开一个终端）
 #
 # 端口都可以在 .env 里改（参考 .env.example）。
 # RocketMQ Broker 对外的 10909 / 10911 / 10912 除外，原因见 .env.example

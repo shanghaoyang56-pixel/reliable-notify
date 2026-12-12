@@ -1,0 +1,36 @@
+server:
+  # 网关的端口，来自 .env（没有这个文件就用默认值）。这是唯一对外的入口：业务方、管理后台都只连它
+  port: ${GATEWAY_PORT:9100}
+
+spring:
+  application:
+    # 服务名。注册到 Nacos 时用的就是它
+    name: notify-gateway
+  config:
+    # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
+    # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  cloud:
+    gateway:
+      routes:
+        # 写在前面的先匹配。所以更具体的 /notify/send-sync 要放在 /notify/** 的前面
+        - id: notify-sender-sync
+          uri: http://127.0.0.1:${SENDER_PORT:9102}
+          predicates:
+            # 同步对照接口（只在压测时打开）在发送服务里，渠道处理器都在那边
+            - Path=/notify/send-sync
+        - id: notify-api
+          uri: http://127.0.0.1:${API_PORT:9101}
+          predicates:
+            # 提交通知、查询链路
+            - Path=/notify/**
+        - id: notify-sender
+          uri: http://127.0.0.1:${SENDER_PORT:9102}
+          predicates:
+            # 渠道限流、夜间屏蔽、mock 短信、人工补偿
+            - Path=/admin/mock-sms/**,/admin/quiet-hours/**,/admin/rate-limit/**,/admin/records/**
+        - id: notify-scheduler
+          uri: http://127.0.0.1:${SCHEDULER_PORT:9103}
+          predicates:
+            # 定时提醒
+            - Path=/admin/remind/**

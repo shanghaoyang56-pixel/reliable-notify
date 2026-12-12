@@ -1,0 +1,70 @@
+server:
+  # 定时服务自己的端口，来自 .env（没有这个文件就用默认值）。平时只通过网关访问，不直接对外
+  port: ${SCHEDULER_PORT:9103}
+
+spring:
+  application:
+    # 服务名。注册到 Nacos 时用的就是它，别的服务也按这个名字找到它
+    name: notify-scheduler
+  config:
+    # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
+    # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  datasource:
+    # 时区的说明见 notify-api 的 application.yml（连接串和那边一样）
+    url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
+    username: notify
+    password: notify
+    hikari:
+      # 单体时接口、转发器、消费线程共用一个 30 个连接的池，拆分后这个值原样带到了三个服务里，没有重新调过。
+      # 这个服务只有扫描和清理在用库，30 个是用不满的
+      maximum-pool-size: 30
+  data:
+    redis:
+      # compose 里的 Redis。提醒扫描和过期数据清理的分布式锁用的是它
+      host: 127.0.0.1
+      port: ${REDIS_PORT:16379}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    # SQL 交给 SLF4J 输出：把 mapper 包的日志调到 DEBUG 就能看到实际执行的 SQL
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+
+notify:
+  # 提醒请求和手工提交通知写的是同一个 outbox、投递到同一个 Topic。
+  # 现在（只搬代码的阶段）这个服务还直接写接入服务的表，所以用得到它；改成通过接口调用之后这一项就不需要了
+  topic: notify-send-topic
+  # 定时提醒：扫描 patent_fee 表，给到了提醒节点的专利年费生成通知请求
+  remind:
+    # 每天几点扫一次。也可以随时用 POST /admin/remind/scan 手动触发
+    cron: "0 0 9 * * *"
+    # 提前几天提醒。到了最近的那个节点就提醒一次；当天没扫成，下次扫到会补发
+    ahead-days: 1, 7, 30
+    # 用哪些模板提醒。邮件模板发给 owner_email，短信模板发给 owner_phone
+    templates: PATENT_FEE_DUE_EMAIL, PATENT_FEE_DUE_SMS
+    # 一轮最多处理多少条
+    batch-size: 100
+  # 过期数据的清理：定时删掉保留期之外的 outbox 消息和状态变更日志，见 RetentionCleanupJob
+  cleanup:
+    # 每天几点跑一次。挑业务最少的时间段
+    cron: "0 30 3 * * *"
+    # 保留多少天。这么多天之前已经投递的 outbox 消息、这么多天之前的状态变更日志会被删掉。
+    # send_record 不删：查链路时主体还在，只是很老的记录查不到逐次的状态变更了
+    retention-days: 30
+    # 每批删多少条。一批一个短事务，不用一条 DELETE 删完，避免大事务和长时间的锁
+    batch-size: 1000
+    # 批与批之间停顿多少毫秒，给正常的读写留出空隙。0 表示不停顿
+    batch-interval-ms: 200
+    # 一轮最多删多少批（每张表各算一次），删不完的留到下一轮
+    max-batches-per-run: 1000
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    com.reliable.notify.common.dal.mysql: debug

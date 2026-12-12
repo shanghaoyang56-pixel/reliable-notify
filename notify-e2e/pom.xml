@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.reliable</groupId>
+        <artifactId>reliable-notify</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>notify-e2e</artifactId>
+    <name>notify-e2e</name>
+    <description>跨服务的测试：数据所有权、初始化脚本，以及整条链路的故障注入。自己没有主代码，只依赖各个服务</description>
+
+    <!--
+      这些依赖都是 test 范围的：这个模块不参与部署，只是把各个服务的类放到测试的类路径上，
+      测试才能把它们当子进程启动（见 notify-test-support 的 LocalCluster）
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-common</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-sender</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-scheduler</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-gateway</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-test-support</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!--
+                      在仓库根目录下跑：docker compose 要在那里才找得到 docker-compose.yml，
+                      另起的服务进程也在那里读 .env
+                    -->
+                    <workingDirectory>${basedir}/..</workingDirectory>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

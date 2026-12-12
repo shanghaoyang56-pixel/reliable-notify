@@ -14,8 +14,26 @@
     <groupId>com.reliable</groupId>
     <artifactId>reliable-notify</artifactId>
     <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
     <name>reliable-notify</name>
-    <description>可靠异步通知服务：本地消息表 + RocketMQ</description>
+    <description>可靠异步通知服务（微服务版）的父工程：聚合各个模块，统一管理依赖版本和构建配置，自己不含代码</description>
+
+    <modules>
+        <!-- 共享的 DTO、枚举、工具类 -->
+        <module>notify-common</module>
+        <!-- 各模块的测试都要用的公共测试设施，不参与部署 -->
+        <module>notify-test-support</module>
+        <!-- 接入服务：发送接口、本地消息表、Outbox 转发器、链路查询 -->
+        <module>notify-api</module>
+        <!-- 发送服务：消费 MQ、渠道、幂等状态机、限流、频次去重、夜间屏蔽、死信与人工补偿 -->
+        <module>notify-sender</module>
+        <!-- 定时服务：到期提醒扫描、过期数据清理 -->
+        <module>notify-scheduler</module>
+        <!-- 统一入口 -->
+        <module>notify-gateway</module>
+        <!-- 跨服务的测试：数据所有权、初始化脚本、整条链路的故障注入 -->
+        <module>notify-e2e</module>
+    </modules>
 
     <properties>
         <!--
@@ -27,102 +45,152 @@
         <mybatis-plus.version>3.5.19</mybatis-plus.version>
         <!-- 2.3.6 内部对应 rocketmq-client 5.3.2，和 docker-compose 里的 Broker 版本一致 -->
         <rocketmq-spring.version>2.3.6</rocketmq-spring.version>
+        <rocketmq-client.version>5.3.2</rocketmq-client.version>
+        <!-- rocketmq-common 5.3.2 自己声明的两个依赖的版本，见下面 dependencyManagement 里的说明 -->
+        <rocketmq-fastjson.version>1.2.83</rocketmq-fastjson.version>
+        <rocketmq-guava.version>32.0.1-jre</rocketmq-guava.version>
         <springdoc.version>2.10.1</springdoc.version>
         <!-- 3.52.0 是 Redisson 3.x 的最后一个版本，默认对接 Spring Boot 3.5。
              4.x 默认对接的是 Spring Boot 4.1（带的是 redisson-spring-data-41），和本项目的 Spring Boot 3.5 不匹配 -->
         <redisson.version>3.52.0</redisson.version>
+
+        <!--
+          Spring Cloud 和 Spring Cloud Alibaba 的版本是按官方的版本对应表选的，不是凭记忆写的。依据（2026-12-11 查的）：
+          1. Spring Cloud 官方 wiki「Supported Versions」：Spring Boot 3.5.x 对应 Spring Cloud 2025.0（Northfields）。
+             2025.0 系列最新的补丁版是 2025.0.3，它的父 POM（spring-cloud-build 4.3.4）里写的 spring-boot.version 是 3.5.15，
+             和本项目用的 3.5.16 是同一个小版本线
+          2. Spring Cloud Alibaba 官方 README（2025.0.x 分支）：「2025.0.x 分支对应的是 Spring Cloud 2025.0.x 与 Spring Boot 3.5.x」。
+             Maven 仓库里这个系列已发布的正式版是 2025.0.0.0（同一个系列还有 -preview，以及面向 Spring Boot 4 的 2025.1.0.0）
+          注意 Spring Cloud Alibaba 的 GitHub wiki「版本说明」页只更新到 2022.0.0.0，已经过时，不要以它为准
+        -->
+        <spring-cloud.version>2025.0.3</spring-cloud.version>
+        <spring-cloud-alibaba.version>2025.0.0.0</spring-cloud-alibaba.version>
     </properties>
 
-    <dependencies>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-validation</artifactId>
-        </dependency>
+    <dependencyManagement>
+        <dependencies>
+            <!-- 本工程自己的模块 -->
+            <dependency>
+                <groupId>com.reliable</groupId>
+                <artifactId>notify-common</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.reliable</groupId>
+                <artifactId>notify-test-support</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.reliable</groupId>
+                <artifactId>notify-api</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.reliable</groupId>
+                <artifactId>notify-sender</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.reliable</groupId>
+                <artifactId>notify-scheduler</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.reliable</groupId>
+                <artifactId>notify-gateway</artifactId>
+                <version>${project.version}</version>
+            </dependency>
 
-        <!-- 数据访问：MyBatis-Plus 的 Spring Boot 3 专用 starter -->
-        <dependency>
-            <groupId>com.baomidou</groupId>
-            <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
-            <version>${mybatis-plus.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.mysql</groupId>
-            <artifactId>mysql-connector-j</artifactId>
-            <scope>runtime</scope>
-        </dependency>
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.alibaba.cloud</groupId>
+                <artifactId>spring-cloud-alibaba-dependencies</artifactId>
+                <version>${spring-cloud-alibaba.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
 
-        <!-- 邮件渠道：用 JavaMailSender 把邮件发到本地 Mailpit -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-mail</artifactId>
-        </dependency>
-
-        <!-- RocketMQ 客户端：RocketMQTemplate 发消息，@RocketMQMessageListener 消费 -->
-        <dependency>
-            <groupId>org.apache.rocketmq</groupId>
-            <artifactId>rocketmq-spring-boot-starter</artifactId>
-            <version>${rocketmq-spring.version}</version>
-        </dependency>
-
-        <!-- Redis：定时任务的分布式锁、渠道限流、频次去重。
-             版本为什么锁 3.52.0 见上面 redisson.version 的注释 -->
-        <dependency>
-            <groupId>org.redisson</groupId>
-            <artifactId>redisson-spring-boot-starter</artifactId>
-            <version>${redisson.version}</version>
-        </dependency>
-
-        <!-- Swagger：不做前端管理后台，用接口文档代替 -->
-        <dependency>
-            <groupId>org.springdoc</groupId>
-            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-            <version>${springdoc.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.projectlombok</groupId>
-            <artifactId>lombok</artifactId>
-            <optional>true</optional>
-        </dependency>
-
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-test</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <!-- 集成测试用 Testcontainers 起一个真实的 MySQL，行为和 compose 里的一致 -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-testcontainers</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.testcontainers</groupId>
-            <artifactId>mysql</artifactId>
-            <scope>test</scope>
-        </dependency>
-    </dependencies>
+            <!--
+              上面两个 BOM 里有几个第三方库的版本和原来单体用的不一样。单体版（标签 v1-monolith）的这些版本来自 Spring Boot 的父 POM
+              和 rocketmq-spring 2.3.6，拆分不应该顺带把它们换掉，所以在这里钉回原来的版本
+              （和单体逐个比对过依赖清单，见 README「从单体到微服务的演进」）：
+              rocketmq-client、rocketmq-acl：Spring Cloud Alibaba 的 BOM 管成了 5.3.1，原来随 rocketmq-spring 带进来的是 5.3.2
+              （和 compose 里的 Broker 同版本）
+              fastjson、guava：都是 rocketmq-common 实际在用的库。Spring Cloud Alibaba 的 BOM 把 fastjson 管成了 2.0.58
+              （名字没变，但它是 2.x 的兼容包，不是原来的 1.2.83），guava 管成了 33.4.8-jre
+              lombok、slf4j-api：Spring Cloud Alibaba 的 BOM 也管了，以 Spring Boot 父 POM 选的为准
+            -->
+            <dependency>
+                <groupId>org.apache.rocketmq</groupId>
+                <artifactId>rocketmq-client</artifactId>
+                <version>${rocketmq-client.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.rocketmq</groupId>
+                <artifactId>rocketmq-acl</artifactId>
+                <version>${rocketmq-client.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.alibaba</groupId>
+                <artifactId>fastjson</artifactId>
+                <version>${rocketmq-fastjson.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>${rocketmq-guava.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.projectlombok</groupId>
+                <artifactId>lombok</artifactId>
+                <version>${lombok.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-api</artifactId>
+                <version>${slf4j.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <build>
+        <pluginManagement>
+            <plugins>
+                <!--
+                  把每个服务的运行时类路径（编译和运行范围的依赖，不含测试依赖）写到 target/runtime-classpath.txt。
+                  跨服务的链路测试要用它把服务当子进程启动起来，启动出来的进程和真实部署用的是同一套依赖，
+                  见 notify-test-support 的 ServiceProcess。各个可运行的服务模块自己声明启用它
+                -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-dependency-plugin</artifactId>
+                    <executions>
+                        <execution>
+                            <id>write-runtime-classpath</id>
+                            <phase>generate-test-resources</phase>
+                            <goals>
+                                <goal>build-classpath</goal>
+                            </goals>
+                            <configuration>
+                                <outputFile>${project.build.directory}/runtime-classpath.txt</outputFile>
+                                <includeScope>runtime</includeScope>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+            </plugins>
+        </pluginManagement>
         <plugins>
-            <plugin>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-maven-plugin</artifactId>
-                <configuration>
-                    <excludes>
-                        <exclude>
-                            <groupId>org.projectlombok</groupId>
-                            <artifactId>lombok</artifactId>
-                        </exclude>
-                    </excludes>
-                    <!-- 让 Java 控制台按 UTF-8 输出中文（Windows 控制台默认 GBK，否则日志是乱码） -->
-                    <jvmArguments>-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</jvmArguments>
-                </configuration>
-            </plugin>
+            <!--
+              所有模块的测试 JVM 都按 UTF-8 输出中文（Windows 控制台默认 GBK，否则日志和断言信息是乱码）。
+              可执行的服务模块另外声明 spring-boot-maven-plugin，见各自的 pom
+            -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>

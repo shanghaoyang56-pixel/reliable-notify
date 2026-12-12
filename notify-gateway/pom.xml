@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.reliable</groupId>
+        <artifactId>reliable-notify</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>notify-gateway</artifactId>
+    <name>notify-gateway</name>
+    <description>统一入口：按请求路径把请求转给后面的服务</description>
+
+    <dependencies>
+        <!--
+          Spring Cloud Gateway（服务端，基于 WebFlux 和 Netty，不是 Spring MVC）。
+          版本由父 POM 里的 spring-cloud-dependencies 管理
+
+          server-webflux 这个 artifact 是按启动时的提示加的：Spring Cloud 2025.0 里 server 模块正在改名，
+          starter 带进来的还是旧名字的 spring-cloud-gateway-server，不加这个的话每次启动都会打一段「已废弃」的警告
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-gateway</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-gateway-server-webflux</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-test-support</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </exclude>
+                    </excludes>
+                    <!-- 让 Java 控制台按 UTF-8 输出中文（Windows 控制台默认 GBK，否则日志是乱码） -->
+                    <jvmArguments>-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</jvmArguments>
+                </configuration>
+            </plugin>
+            <!-- 把运行时类路径写到 target/runtime-classpath.txt，给跨服务的链路测试另起进程时用，配置见父 POM -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

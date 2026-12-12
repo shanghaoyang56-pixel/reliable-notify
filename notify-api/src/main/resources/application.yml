@@ -1,0 +1,73 @@
+server:
+  # 接入服务自己的端口，来自 .env（没有这个文件就用默认值）。平时只通过网关访问，不直接对外
+  port: ${API_PORT:9101}
+
+spring:
+  application:
+    # 服务名。注册到 Nacos 时用的就是它，别的服务也按这个名字找到它
+    name: notify-api
+  config:
+    # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
+    # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  datasource:
+    # MySQL 镜像默认是 UTC，会比本地时间慢 8 小时。时区在服务端解决：
+    # docker-compose.yml 里用 --default-time-zone=+08:00 把它调成北京时间，这里不需要再动连接时区。
+    # （不要加 forceConnectionTimeZoneToSession=true：它依赖服务端装载了命名时区表，没装的 MySQL 会直接连不上）
+    url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
+    username: notify
+    password: notify
+    hikari:
+      # 连接池默认只有 10 个连接。单体时接口、转发器、消费线程共用一个池，10 个不够：压测时消费者一干活，接口就拿不到连接，
+      # 10 个并发下接口吞吐从 283 掉到 109（条/秒）。调到 30 之后接口不再被拖慢，数字见 docs/load-test-report.md。
+      # 拆分后消费线程不在这个服务里了，这个值先保持不变，没有重新调过
+      maximum-pool-size: 30
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    # SQL 交给 SLF4J 输出：把 mapper 包的日志调到 DEBUG 就能看到实际执行的 SQL
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+
+rocketmq:
+  name-server: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:${ROCKETMQ_NAMESRV_PORT:9876}}
+  producer:
+    group: notify-producer
+    send-message-timeout: 3000
+    retry-times-when-send-failed: 1
+
+notify:
+  # 通知消息统一投递到这个 Topic
+  topic: notify-send-topic
+  outbox:
+    # 转发器开关。关掉之后这个实例不投递 outbox 里的消息（只扫不发的「把间隔调大」做不到这一点：
+    # 定时任务在启动时会先跑一次）。测试「写库之后、投递之前进程崩溃」时，由测试程序另起的子进程把它关掉
+    enabled: true
+    # 转发器多久扫一次 outbox 表。消息从落库到被投递，平均要等「半个扫描间隔」，这是端到端延迟的主要来源：
+    # 压测时每秒提交 80 条，间隔 500 毫秒时端到端 P95 是 1112 毫秒，调成 100 毫秒后是 293 毫秒，接口不受影响
+    scan-interval-ms: 100
+    # 一轮最多处理多少条。每轮多出来的那部分花在逐条发 MQ 上，批量越大吞吐越高
+    batch-size: 500
+    # 投递失败后的退避时间：base、base*2、base*4 ... 封顶 max（单位：秒）
+    backoff-base-seconds: 1
+    backoff-max-seconds: 30
+  # 故障注入开关：只用于测试，平时保持 false
+  fault:
+    # 写完两张表、事务提交前抛异常
+    before-tx-commit: false
+    # MQ 已发送成功、outbox 还没改成 SENT 时抛异常（模拟进程在两步之间崩溃）
+    after-send-before-mark: false
+    # 写完两张表、事务提交之后让进程直接退出（相当于 kill -9）。配合关掉转发器，
+    # 用来测「写库之后、投递之前进程崩溃」。只在测试里由测试程序另起的子进程打开，不要在正常运行的实例上打开
+    halt-after-tx-commit: false
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    # 想看转发器实际执行的 SQL（包括 FOR UPDATE SKIP LOCKED），保持 debug
+    com.reliable.notify.common.dal.mysql: debug

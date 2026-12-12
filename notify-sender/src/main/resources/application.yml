@@ -1,0 +1,117 @@
+server:
+  # 发送服务自己的端口，来自 .env（没有这个文件就用默认值）。平时只通过网关访问，不直接对外
+  port: ${SENDER_PORT:9102}
+
+spring:
+  application:
+    # 服务名。注册到 Nacos 时用的就是它，别的服务也按这个名字找到它
+    name: notify-sender
+  config:
+    # 让应用和 docker compose 共用同一份端口配置，文件不存在也不报错。
+    # 在仓库根目录启动时读得到 .env；在本模块目录下启动（mvn spring-boot:run）时读上一级的
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
+  datasource:
+    # 时区的说明见 notify-api 的 application.yml（连接串和那边一样）
+    url: jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/notify?useUnicode=true&characterEncoding=utf8
+    username: notify
+    password: notify
+    hikari:
+      # 单体时接口、转发器、消费线程共用一个 30 个连接的池，拆分后这个值原样带过来了，没有重新调过。
+      # 消费一条消息要提交 4 次事务，20 个消费线程都在这个服务里，所以这 30 个连接现在只给它们用
+      maximum-pool-size: 30
+  data:
+    redis:
+      # compose 里的 Redis。Redisson 从这里读地址：渠道限流、频次去重都用它。
+      # Redis 不可用时的处理见 ChannelRateLimiter、FrequencyDeduper 里的注释
+      host: 127.0.0.1
+      port: ${REDIS_PORT:16379}
+  mail:
+    # Mailpit：本地收邮件的测试邮箱
+    host: 127.0.0.1
+    port: ${MAILPIT_SMTP_PORT:1025}
+    # 必须显式设超时。JavaMail 默认是无限等待，邮件服务器一旦没有响应，消费线程会永远卡在 SENDING
+    properties:
+      mail.smtp:
+        connectiontimeout: 3000
+        timeout: 5000
+        writetimeout: 5000
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    # SQL 交给 SLF4J 输出：把 mapper 包的日志调到 DEBUG 就能看到实际执行的 SQL
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+
+rocketmq:
+  name-server: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:${ROCKETMQ_NAMESRV_PORT:9876}}
+  producer:
+    # 发送服务目前不发消息，这个组配着是为了 RocketMQTemplate 能创建出来
+    group: notify-sender-producer
+    send-message-timeout: 3000
+    retry-times-when-send-failed: 1
+
+notify:
+  # 通知消息所在的 Topic，要和 notify-api 里的一致
+  topic: notify-send-topic
+  # NotifyConsumer 的消费组。死信 Topic 的名字是「%DLQ% + 消费组名」，所以改名要小心
+  consumer-group: notify_consumer_group
+  # 死信消费者自己的消费组，必须和上面不是一个组
+  dlq-consumer-group: notify_dlq_consumer_group
+  consumer:
+    # 消费失败最多重试几次，重试耗尽后消息进入死信队列。
+    # 配合 broker.conf 里调短的延迟级别，重试间隔是 2 秒、5 秒、10 秒
+    max-reconsume-times: 3
+    # 消费者启动失败后（通常是 NameServer 暂时连不上）隔多久重试。启动失败不会拖垮应用的启动
+    start-retry-seconds: 10
+  send-record:
+    # SENDING 状态超过多少分钟没有结果，就认为消费者在发送途中崩溃了，重置并重发
+    stale-sending-minutes: 2
+    stale-check-interval-ms: 60000
+  channel:
+    email:
+      # 发件人地址。Mailpit 只收不投，填什么都行
+      from: notify@example.com
+    # mock 短信渠道。运行时可以通过 PUT /admin/mock-sms/config 修改，不用重启
+    mock-sms:
+      # 模拟供应商的处理耗时，单位毫秒
+      delay-ms: 50
+      # 失败率，0.0 ~ 1.0
+      fail-rate: 0.0
+      # 失败时模拟哪种错误：RETRYABLE 系统繁忙，NON_RETRYABLE 号码异常
+      fail-kind: RETRYABLE
+  # 渠道限流：每个渠道一条规则，interval-ms 毫秒内最多调用渠道 rate 次
+  rate-limit:
+    # 总开关。运行时可以用 PUT /admin/rate-limit/config 改，不用重启
+    enabled: true
+    # 被限流的消息隔多久重新投递。第 n 次被推迟后等 defer-delay-ms 的 2^(n-1) 倍，封顶 defer-max-ms；
+    # 实际再乘 1 ~ 2 倍的随机量，让同一批被推迟的消息错开回来
+    defer-delay-ms: 1000
+    defer-max-ms: 30000
+    # 没有配置规则的渠道不限流。额度是多个应用实例共用的一份
+    rules:
+      EMAIL:
+        rate: 50
+        interval-ms: 1000
+      SMS:
+        rate: 20
+        interval-ms: 1000
+  # 夜间屏蔽：这段时间里的非紧急通知推迟到结束时间再发，紧急通知（模板的 urgent = 1）不受影响
+  quiet-hours:
+    # 运行时可以用 PUT /admin/quiet-hours/config 改，不用重启
+    enabled: true
+    start: "22:00"
+    end: "08:00"
+  # 同步对照接口 POST /notify/send-sync 的开关。打开后可以在请求线程里直接调渠道，不写库、不进队列，
+  # 只用来在压测时和异步接口比接口延迟。平时保持 false
+  compare:
+    sync-endpoint-enabled: false
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    com.reliable.notify.common.dal.mysql: debug
