@@ -65,6 +65,11 @@ def http(method, url, body=None):
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     request = urllib.request.Request(url, data=data, method=method,
                                      headers={"Content-Type": "application/json;charset=UTF-8"})
+    if urllib.parse.urlsplit(url).path.startswith(("/notify/", "/admin/")):
+        token = os.getenv("NOTIFY_TOKEN")
+        if not token:
+            raise RuntimeError("请为本地压测设置短期 ADMIN 令牌 NOTIFY_TOKEN")
+        request.add_header("Authorization", "Bearer " + token)
     with OPENER.open(request, timeout=60) as response:
         raw = response.read()
     if not raw:

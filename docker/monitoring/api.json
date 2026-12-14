@@ -1,0 +1,372 @@
+{
+  "uid": "notify-api",
+  "title": "可靠通知 · API 性能",
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "发送接口 · 请求速率",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_server_requests_seconds_count{job=\"notify-api\",uri=\"/notify/send\"}[10s]))",
+          "legendFormat": "发送接口 · 请求速率",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "发送接口 · 服务端 P95",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by(le)(rate(http_server_requests_seconds_bucket{job=\"notify-api\",uri=\"/notify/send\"}[10s])))",
+          "legendFormat": "发送接口 · 服务端 P95",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "数据库 · 活跃连接",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "hikaricp_connections_active{job=\"notify-api\"}",
+          "legendFormat": "数据库 · 活跃连接",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "数据库 · 等待连接的线程",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "hikaricp_connections_pending{job=\"notify-api\"}",
+          "legendFormat": "数据库 · 等待连接的线程",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "数据库 · 平均获取连接耗时",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(hikaricp_connections_acquire_seconds_sum{job=\"notify-api\"}[10s]) / rate(hikaricp_connections_acquire_seconds_count{job=\"notify-api\"}[10s])",
+          "legendFormat": "数据库 · 平均获取连接耗时",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "JVM · 堆内存使用量",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(jvm_memory_used_bytes{job=\"notify-api\",area=\"heap\"})",
+          "legendFormat": "JVM · 堆内存使用量",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "API 进程 · CPU 使用率",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_cpu_usage{job=\"notify-api\"}",
+          "legendFormat": "API 进程 · CPU 使用率",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "API 指标可用性 · 1 为在线",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"notify-api\"}",
+          "legendFormat": "API 指标可用性 · 1 为在线",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "三路积压 · 各自计数",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "notify_backlog_messages{job=\"notify-api\"}",
+          "legendFormat": "{{source}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "采样有效性 · 1 为有效",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "notify_backlog_fresh{job=\"notify-api\"}",
+          "legendFormat": "{{source}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "普通通知暂停受理 · 1 为暂停",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "notify_backlog_blocked{job=\"notify-api\"}",
+          "legendFormat": "{{instance}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "拒绝请求 · 每秒",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "notify-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(notify_backlog_rejected_total{job=\"notify-api\"}[30s])",
+          "legendFormat": "{{instance}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

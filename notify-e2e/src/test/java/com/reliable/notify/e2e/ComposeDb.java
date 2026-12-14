@@ -35,6 +35,44 @@ public final class ComposeDb {
         return new ComposeDb();
     }
 
+    public boolean sendingWithContent(String id) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM send_record WHERE request_id=? AND status='SENDING' AND content<>''",
+                Integer.class, id) == 1;
+    }
+
+    public int receipts(String id) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM sms_receipt WHERE request_id=?", Integer.class, id);
+    }
+
+    public void interruptBeforeWriteback(String id, Runnable interrupt) throws Exception {
+        // 锁住这一条发送记录，回执事务仍能独立提交。故障只针对测试子进程。
+        try (var connection = jdbc.getDataSource().getConnection()) {
+            connection.setAutoCommit(false);
+            try (var lock = connection.prepareStatement(
+                    "SELECT id FROM send_record WHERE request_id=? AND status='SENDING' FOR UPDATE")) {
+                lock.setString(1, id);
+                try (var rows = lock.executeQuery()) {
+                    if (!rows.next()) throw new AssertionError("未能锁定发送中的记录");
+                }
+                long limit = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(25);
+                while (receipts(id) == 0 && System.nanoTime() < limit) Thread.sleep(100);
+                if (receipts(id) != 1) throw new AssertionError("未收到供应商回执");
+                interrupt.run();
+            } finally {
+                connection.rollback();
+            }
+        }
+        jdbc.update("UPDATE send_record SET updated_at=DATE_SUB(NOW(), INTERVAL 10 MINUTE) WHERE request_id=?", id);
+    }
+
+    public void createUrgentEmail(String code) {
+        jdbc.update("INSERT INTO notify_template(code,channel,title,content,urgent) VALUES (?, 'EMAIL', 'urgent', 'test', 1)", code);
+    }
+
+    public void deleteUrgentEmail(String code) {
+        jdbc.update("DELETE FROM notify_template WHERE code=? AND urgent=1", code);
+    }
+
     // ====================================
     // 通知相关的表
     // ====================================
@@ -88,6 +126,18 @@ public final class ComposeDb {
         return count != null ? count : 0;
     }
 
+    /** 按批核对每个请求恰好有一条成功短信，避免逐条 HTTP 查询给压测增加额外负载。 */
+    public long successfulSmsRequests(List<String> ids) {
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        String slots = String.join(",", Collections.nCopies(ids.size(), "?"));
+        return jdbc.queryForObject("SELECT COUNT(*) FROM (SELECT request_id FROM send_record "
+                + "WHERE request_id IN (" + slots + ") GROUP BY request_id HAVING COUNT(*) = 1 "
+                + "AND MAX(channel) = 'SMS' AND MAX(status) = 'SUCCESS' AND MAX(attempts) = 1) ok",
+                Long.class, ids.toArray());
+    }
+
     /**
      * @return 一个请求有几条发送记录（消费者还没处理到时是 0）
      */
@@ -129,6 +179,7 @@ public final class ComposeDb {
         }
         String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
         Object[] args = requestIds.toArray();
+        jdbc.update("DELETE FROM sms_receipt WHERE request_id IN (" + placeholders + ")", args);
         jdbc.update("DELETE FROM send_record_log WHERE request_id IN (" + placeholders + ")", args);
         jdbc.update("DELETE FROM send_record WHERE request_id IN (" + placeholders + ")", args);
         jdbc.update("DELETE FROM notify_request WHERE request_id IN (" + placeholders + ")", args);

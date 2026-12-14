@@ -132,7 +132,7 @@ public abstract class ComposeTestBase {
     /**
      * 这个用例提交过的所有 requestId，用例结束时按它清理本地库，不污染开发数据；对账也按它来
      */
-    protected final List<String> requestIds = new ArrayList<>();
+    protected final List<String> requestIds = java.util.Collections.synchronizedList(new ArrayList<>());
 
     /**
      * 用例类对接入服务有特殊要求（见 {@link #apiOverrides()}）时，这里存着那个进程；平时是空的，用默认的那个

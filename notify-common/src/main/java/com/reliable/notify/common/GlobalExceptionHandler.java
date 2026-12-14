@@ -15,6 +15,10 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ServiceException.class)
     public ResponseEntity<CommonResult<Void>> serviceExceptionHandler(ServiceException ex) {
+        if (ex.getCode() == ErrorCode.OVERLOADED.getCode()) {
+            return ResponseEntity.status(429).header("Retry-After", "5")
+                    .body(CommonResult.error(ex.getCode(), ex.getMessage()));
+        }
         log.warn("[serviceExceptionHandler][业务异常：code = {}，msg = {}]", ex.getCode(), ex.getMessage());
         return ResponseEntity.status(ex.getCode())
                 .body(CommonResult.error(ex.getCode(), ex.getMessage()));

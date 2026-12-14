@@ -67,7 +67,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         assertEquals(1, attemptOfA);
 
         // 2. 过了很久，超时任务认为 A 崩溃了：把记录重置成 PENDING
-        assertTrue(transitionService.resetStaleSending(record.getId(), 2, message));
+        assertTrue(expireAndReset(record, message));
 
         // 3. 线程 B 重新投递，抢到发送权，开始发送。它拿到的号和 A 的不一样
         int attemptOfB = transitionService.markSending(record.getId(), requestId);
@@ -101,7 +101,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         int attemptOfA = transitionService.markSending(record.getId(), requestId);
-        transitionService.resetStaleSending(record.getId(), 2, message);
+        expireAndReset(record, message);
         transitionService.markSending(record.getId(), requestId);
 
         // A 醒过来报告成功。B 还在发送，这条记录不能被 A 标成 SUCCESS
@@ -117,7 +117,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         String requestId = message.requestId();
         SendRecordDO record = transitionService.createPendingRecord(requestId, "SMS", PHONE);
         int attemptOfA = transitionService.markSending(record.getId(), requestId);
-        transitionService.resetStaleSending(record.getId(), 2, message);
+        expireAndReset(record, message);
         transitionService.markSending(record.getId(), requestId);
         // 新的这一次发送开始之后的状态。A 迟到的写入不应该让它有任何变化
         SendRecordDO beforeLateWrites = reload(record);
@@ -152,7 +152,7 @@ class SendRecordFencingTest extends IntegrationTestBase {
         assertEquals(first, second, "推迟之后的下一次抢占，号和上一次相同");
 
         // 卡在渠道调用里 → 超时任务重置 → 重新抢占：号一定变大，旧线程带着旧号回来就写不进去
-        transitionService.resetStaleSending(record.getId(), 2, message);
+        expireAndReset(record, message);
         int afterReset = transitionService.markSending(record.getId(), requestId);
         assertTrue(afterReset > second, "被超时任务重置之后，新抢占拿到的号一定比旧的大");
     }
@@ -177,6 +177,13 @@ class SendRecordFencingTest extends IntegrationTestBase {
     private long outboxCount(String requestId) {
         return sendOutboxMessageMapper.selectCount(
                 Wrappers.lambdaQuery(SendOutboxMessageDO.class).eq(SendOutboxMessageDO::getRequestId, requestId)).longValue();
+    }
+
+    private boolean expireAndReset(SendRecordDO record, OutboxPayload message) {
+        sendRecordMapper.update(null, Wrappers.lambdaUpdate(SendRecordDO.class)
+                .eq(SendRecordDO::getId, record.getId())
+                .set(SendRecordDO::getUpdatedAt, java.time.LocalDateTime.now().minusMinutes(10)));
+        return transitionService.resetStaleSending(record.getId(), 2, message);
     }
 
     private List<String> toStatuses(Long recordId) {

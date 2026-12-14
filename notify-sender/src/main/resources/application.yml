@@ -125,7 +125,7 @@ springdoc:
 
 logging:
   level:
-    com.reliable.notify.sender.dal.mysql: debug
+    com.reliable.notify.sender.dal.mysql: ${NOTIFY_SQL_LOG_LEVEL:INFO}
 
 # 独立管理端口，默认仅本机可抓取。多实例运行时为每个实例指定不同端口。
 management:

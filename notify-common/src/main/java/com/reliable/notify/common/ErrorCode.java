@@ -11,6 +11,7 @@ import lombok.Getter;
 public enum ErrorCode {
 
     BAD_REQUEST(400, "请求参数不正确"),
+    OVERLOADED(429, "通知积压，暂未受理，请稍后重试"),
     NOT_FOUND(404, "资源不存在"),
     BIZ_KEY_DUPLICATE(409, "重复的通知请求"),
     PATENT_NO_DUPLICATE(409, "专利号已存在"),

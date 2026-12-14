@@ -40,5 +40,8 @@ public enum SendRecordStatus {
     /**
      * 被规则拦下，没有发送，例如同一接收人发送太频繁
      */
-    FILTERED
+    FILTERED,
+
+    /** 渠道结果不确定，暂停自动重发，等待核查。 */
+    UNKNOWN
 }

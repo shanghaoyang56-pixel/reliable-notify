@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/shanghaoyang56-pixel/reliable-notify/actions/workflows/ci.yml/badge.svg)](https://github.com/shanghaoyang56-pixel/reliable-notify/actions/workflows/ci.yml)
 
-业务方提交一条通知后，系统保证它**不丢、不重、失败可重试、可追踪**。
+系统以本地事务受理通知，采用至少一次投递、消费幂等和渠道对账，支持失败重试和状态追踪。
 
 - 接口只做一件事：在一个本地事务里写业务请求和待投递消息（本地消息表，也就是 Outbox），然后立即返回
 - 投递到 RocketMQ、发送、失败重试、死信、人工补偿都在后台异步进行
@@ -54,12 +54,40 @@ flowchart LR
 
 ## 快速开始
 
-```bash
-docker compose up -d        # MySQL、Redis、RocketMQ（NameServer + Broker）、Mailpit，外加预建 Topic 的一次性容器
-mvn spring-boot:run
+已有数据库先执行下文的短信回执升级。新库由 Compose 初始化。以下命令适用于受信任的本地 PowerShell 开发环境。四个应用从同一终端继承随机签名密钥，默认缺少密钥时启动失败。
+
+```powershell
+docker compose up -d
+mvn -DskipTests install
+$env:NOTIFY_JWT_KEY = python tools/notify_token.py init
+$env:API_METRICS_PORT = '19101'
+$env:SENDER_METRICS_PORT = '19102'
+$apps = foreach ($module in 'notify-api','notify-sender','notify-scheduler','notify-gateway') {
+    $jar = Get-Item "$module/target/$module-0.1.0-SNAPSHOT.jar"
+    Start-Process java -ArgumentList ('-jar "' + $jar.FullName + '"') -WindowStyle Hidden -PassThru
+}
 ```
 
-- 接口文档（Swagger）：<http://127.0.0.1:9100/swagger-ui.html>
+等待服务注册后，在同一终端签发短期令牌并访问网关。用 `$apps | Stop-Process` 停止这组实例。
+
+```powershell
+$token = python tools/notify_token.py OPERATOR --subject local-ops
+Invoke-RestMethod http://127.0.0.1:9100/admin/rate-limit/config -Headers @{Authorization="Bearer $token"}
+```
+
+### 身份与权限
+
+| 角色 | 可执行操作 |
+| --- | --- |
+| CLIENT | POST /notify/send |
+| OPERATOR | 提交通知、查询链路、读取渠道配置、重试 DEAD 记录 |
+| ADMIN | 上述操作、其他管理操作及同步压测。人工核查仍需单独启用 |
+| SERVICE | 仅直连内部接口和调度提交通知，网关不接受服务令牌 |
+
+网关和服务分别校验 HS256 签名、签发方、受众、时效和角色。缺失或无效凭证返回 401，角色不足返回 403，网关对 /internal/ 返回 404。管理请求由 notify.audit 记录操作者、方法、路径和响应状态。业务请求尚未存储调用方归属，CLIENT 无权查询链路。
+
+用户令牌有效期 15 分钟，Feign 自动签发的服务令牌有效期 60 秒。仅在受信环境使用签发脚本，业务调用者只持有令牌。共享密钥的持有者可签发任意角色，当前未提供单令牌撤销。生产部署前应隔离签发权、启用 TLS 并配置密钥轮换。测试集群使用临时随机密钥，普通 MockMvc 业务测试通过测试配置关闭服务过滤器。
+
 - 本地收件箱（Mailpit）：<http://localhost:8025>。它默认只保留最新的 500 封邮件
 - 应用端口默认是 9100。想改端口，把 `.env.example` 复制成 `.env` 再改
 - 环境启动时，一次性容器 `rocketmq-topic-init` 会把应用用到的 Topic 预先建好，建完就退出。不预建的话，全新环境里的第一条通知要多等二十多秒才开始处理：消费者启动时查不到还不存在的 Topic，要等 RocketMQ 的下一次路由刷新。实测全新环境里启动应用后立刻提交一条通知，从提交到发送成功是 1.3 到 1.7 秒，预建之前是 21 秒多。
@@ -97,7 +125,7 @@ mvn spring-boot:run
 - **幂等键**：`send_record` 对 `(request_id, receiver, channel)` 建唯一索引。消费者先插入一条 `PENDING` 记录，插入成功说明是第一次处理；唯一键冲突说明这条消息之前投递过，查出已有的记录，由状态机决定要不要再发。
 - **状态机**：`PENDING → SENDING → SUCCESS / FAILED`。每一次状态变更都是条件更新（`UPDATE … WHERE id = ? AND status = ?`），影响行数为 0 就说明别的线程已经处理过。这是数据库层面的 CAS。
 - **栅栏令牌**：线程抢到 `SENDING` 时会拿到一个尝试号，之后改状态还要带上 `AND attempts = ?`。发送途中线程卡住太久，超时任务会把记录重置并由别的线程重发；卡住的线程醒过来后带着过时的结果来改状态，会因为号对不上被拒绝，覆盖不了新的那次发送。
-- **SENDING 卡住怎么办**：超过 2 分钟没有结果的 `SENDING` 记录由定时任务重置成 `PENDING` 并重新投递。极小概率会重复发送，这是可以接受的代价。
+- **SENDING 卡住怎么办**：超时任务先核对模拟短信回执，有回执则补记成功，无回执才重投。邮件结果不明时转入 `UNKNOWN`。
 - **为什么不只用 Redis 去重**：Redis 的 key 会过期，主从切换时也可能丢。唯一索引是最后一道防线。
 
 ### 3. 失败重试与死信
@@ -142,7 +170,7 @@ mvn spring-boot:run
 
 这样选的理由：
 
-1. **「不丢、不重」的保证在 MySQL，不在 Redis。** 本地消息表保证不丢，唯一索引和条件更新保证不重。Redis 只负责「少打扰用户、保护下游渠道」这一层，它出故障不应该波及前面的保证。
+1. **接入和消费幂等由 MySQL 支撑。** 本地消息表保留待发任务，唯一索引和条件更新保护业务记录。外部渠道仍需独立确认。Redis 只负责「少打扰用户、保护下游渠道」这一层，它出故障不应该波及前面的保证。
 2. **拒绝的后果更重。** 如果 Redis 不可用时不发：每条消息都要等 Redis 恢复。RocketMQ 的消费重试只有 3 次、间隔几秒，Redis 多宕一会儿，积压的消息就会全部耗尽重试、进入死信，只能人工补偿。
 3. **放行的代价是有界的。** 超发的部分由渠道自己的限流兜底；重复提醒由用户容忍。两种后果都是「多发了一点」，而不是「大面积发不出去」。
 4. **Redis 卡死时不能拖住消费线程。** Redisson 默认超时 3 秒、重试 3 次，Redis 卡死不响应时一次调用要等十几秒才报错，消费线程会被它堵住。这里把超时调到 500 毫秒、只重试 1 次（见 `RedissonConfig`），实测 3 次调用约 2 秒就放弃并放行。
@@ -282,7 +310,75 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 | Outbox 转发器为什么不会挡住写入？ | 核心设计 1、`OutboxRelayIsolationTest` |
 | outbox 表和日志表越来越大怎么办？清理的时候会不会影响投递？ | 核心设计 7 |
 
+## 渠道回执与人工核查
+
+新库由初始化脚本建表。已有数据库需在升级 Sender 前使用管理账号执行 [04_sms_receipt.sql](sql/04_sms_receipt.sql)，脚本可重复执行。先停旧版消费者并核查历史 SENDING，旧数据无法补造回执。Docker 已有数据卷不会自动执行新脚本。
+
+- 模拟短信使用 request_id 与 record_id 的联合主键。独立事务写入 sms_receipt 代表模拟供应商受理，重复请求只记一次。Sender 账号只有查询和插入权限。回执不随日志清理，需保留至所有重投窗口结束。同步对照接口没有发送记录，不参与此机制。
+- 已受理的短信在回写中断后可由超时任务直接确认，无需请求 API。内存计数只统计当前进程的调用。真实供应商接入时需要对方提供幂等键和可查询受理凭证，本地回执无法证明外部手机实际收到短信。
+- SMTP 连接明确被拒绝时允许重试。其他 MailSendException、邮件发送中超时或处于发送中收到死信时，标记 UNKNOWN，停止自动重发。用链路查询取得记录 ID 和 attempts，结合邮件服务器日志核实。监控指标为 notify_sender_records_unknown。
+- 核查接口默认关闭。只在已隔离、受控的管理环境设置 NOTIFY_REVIEW_ENABLED=true。向 POST /admin/records/{id}/resolve?attempt=1&accepted=true 提交 text/plain 正文，写入 1 到 300 字的核查依据。确认已受理转 SUCCESS，确认未受理用 accepted=false 转 DEAD，再按需单独调用 retry。证据不足时保留 UNKNOWN。旧尝试号或重复核查返回 409。
+
+## 消息积压与过载保护
+
+API 定时采样三路积压。请求线程只在查到模板后读取本机快照，无需同步调用 MQ 或 Sender。默认每路达到 10,000 条时暂停普通通知，降至 5,000 条或以下才解除该路保护。所有触发保护的有效信号都解除后恢复受理。阈值为初始配置，需要结合实际消费速度和可接受的延迟调整。
+
+| 来源 | 计数范围 |
+| --- | --- |
+| api | outbox_message 的 NEW 行，包括投递失败后正在退避的消息 |
+| mq | 主 Topic 各队列 Broker 最大偏移与消费组提交偏移的正差之和，含尚未提交偏移的在途消息，不包含重试和死信 Topic |
+| sender | send_outbox 已到投递时间的 NEW 行，排除未到期的计划重投 |
+
+三路独立判断，不相加。每个 API 实例启动三个后台采样任务，每次完成后间隔 5 秒。Sender 使用已有的 15 秒数据库快照。某一路连续 45 秒未取得有效新采样时，该路放行并标记失效，其他信号继续生效。启动时尚无数据也会放行。按实例采样存在延迟，水位不是硬容量上限。
+
+普通请求过载时返回 HTTP 429 和 `Retry-After: 5`，本次不写通知请求和 Outbox。调用方应保留原 bizKey，至少等待 5 秒并增加随机退避。过载判断早于唯一键检查，重复请求也可能先收到 429。紧急模板由数据库 urgent 字段标识，只享受受理优先，仍走同一队列和渠道限流。已受理消息的转发、消费和补偿继续运行。
+
+API 环境变量为 `NOTIFY_GUARD_HIGH`、`NOTIFY_GUARD_LOW`、`NOTIFY_GUARD_ENABLED`。要求 0 ≤ low < high。设置 enabled=false 仅监控。MQ 消费组默认 notify_consumer_group，若自定义请让 API 与 Sender 的 `notify.consumer-group` 一致。API 使用现有 RocketMQ 客户端的 Broker 统计接口，需要相应读权限。
+
+[API 大盘](http://127.0.0.1:13000/d/notify-api) 下半部分展示积压、采样有效性、保护状态及每秒拒绝数。Prometheus 对暂停超过 10 秒、采样失效超过 1 分钟分别告警。测试环境运行 `pwsh -NoProfile -File docker/monitoring/verify.ps1` 包含 Broker 停机与保护恢复验证。
+
+## 性能优化
+
+见[六阶段计划与基准数据](docs/optimization-plan.md)。API 和 Sender 的 MyBatis 日志默认 INFO，排查 SQL 时可临时设置环境变量 `NOTIFY_SQL_LOG_LEVEL=DEBUG`，注意 SQL 参数可能含接收人信息。
+
+单实例 API 启动前设置 `API_METRICS_PORT=19101`，多实例分别指定独立端口。访问 [API 性能大盘](http://127.0.0.1:13000/d/notify-api) 查看发送接口速率、服务端 P95、连接等待、堆内存和进程 CPU。管理端口只绑定本机，默认随机分配。API 每 2 秒采样，短时峰值可能漏采。
+
+使用下方隔离环境的前提条件，先启动监控，再执行 `pwsh -NoProfile -File docker/monitoring/verify.ps1 -SqlBenchmark`。脚本先跑 DEBUG 再跑 INFO，各 3 轮，日志位于 target 目录。常规故障验证使用随机 API 管理端口，避免多个 API 进程抢占端口。
+
+### API 批次与连接池对照
+
+使用上面的监控环境和下方隔离测试条件。在仓库根目录执行以下命令。默认只修改 API 的两个参数，Sender 配置不变。汇总依赖 Python 3.9+ 和运行中的本机 Prometheus，请在监控数据保留期内执行。
+
+```powershell
+pwsh -NoProfile -File docker/monitoring/verify.ps1 -PoolBenchmark
+$sample = Get-ChildItem target/notify-verify-*-db.tsv | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+python docker/monitoring/summarize-pool.py $sample.FullName target/pool-results.csv
+```
+
+单独启动 API 时可用 `NOTIFY_API_BATCH_SIZE` 设置每次领取上限，用 `NOTIFY_API_POOL_SIZE` 设置 HikariCP 最大连接数。单组 CSV 中的 group 字段是三轮共用的数据，不应重复求和。
+
 ## Sender 监控
+
+### 本地 Grafana 与验证
+
+在仓库根目录运行以下命令。监控使用独立的 Compose 项目，默认只在本机提供只读访问。使用 Docker Desktop 的 host.docker.internal 采集宿主机 Sender。
+
+```powershell
+docker compose -f docker/monitoring/compose.yml up -d
+$env:SENDER_METRICS_PORT = '19102'
+```
+
+在上述终端启动单个 Sender，或运行下方的隔离测试。打开 [Grafana 发送服务大盘](http://127.0.0.1:13000/d/notify-sender) 查看状态、速率和积压。在 [Prometheus 目标](http://127.0.0.1:19090/targets) 核对 up，在 [告警页](http://127.0.0.1:19090/alerts) 查看离线、快照过期、死信和逾期告警。规则仅在本地评估，未配置外部通知。Prometheus 每 5 秒采集一次，数据库快照默认每 15 秒刷新，短峰值可能落在两次刷新之间。
+
+以下命令会创建新的临时业务环境，写入测试配置、启停测试 Broker、强制退出测试 API，最后删除该次创建的容器和数据卷。使用独立的本地开发环境，确保默认端口空闲、无 .env 和外部服务地址覆盖。需要 Docker Desktop、PowerShell 7、Maven 和 JDK 17 或更高版本。
+
+```powershell
+pwsh -NoProfile -File docker/monitoring/verify.ps1
+```
+
+测试结束时 Sender 随测试进程停止，离线告警会触发。选择测试时间段可回看历史数据。停止监控并保留历史用 `docker compose -f docker/monitoring/compose.yml down`。详见[实测记录](docs/verification-1213.md)。
+
+### 指标查询
 
 启动发送服务前设置环境变量 `SENDER_METRICS_PORT=19102`，同机部署多个实例时分别指定不同端口。默认随机分配管理端口，绑定 127.0.0.1。业务端口和网关无需开放管理路由。
 

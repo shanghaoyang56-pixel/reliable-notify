@@ -1,6 +1,7 @@
 package com.reliable.notify.e2e.gateway;
 
 import com.reliable.notify.common.Channel;
+import com.reliable.notify.security.NotifyAccess.Role;
 import com.reliable.notify.common.CommonResult;
 import com.reliable.notify.common.vo.NotifyTraceRespVO;
 import com.reliable.notify.common.vo.RateLimitConfigVO;
@@ -30,6 +31,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 @EnabledIfSystemProperty(named = "compose", matches = "true",
         disabledReason = "需要先 docker compose up -d，再用 -Dcompose=true 运行")
 class GatewayRoutingComposeTest extends ComposeTestBase {
+    private int get(ServiceProcess service, String path, String token) {
+        var request = org.springframework.web.client.RestClient.create(service.baseUri()).get().uri(path);
+        if (token != null) request.header("Authorization", token);
+        return request.exchange((req, response) -> response.getStatusCode().value());
+    }
 
     private static final ParameterizedTypeReference<CommonResult<NotifyTraceRespVO>> TRACE_RESPONSE =
             new ParameterizedTypeReference<>() {
@@ -50,6 +56,17 @@ class GatewayRoutingComposeTest extends ComposeTestBase {
         nacos.awaitHealthyInstances("notify-scheduler", 1, Duration.ofSeconds(30));
         nacos.awaitHealthyInstances("notify-api", 1, Duration.ofSeconds(30));
         nacos.awaitHealthyInstances("notify-sender", 1, Duration.ofSeconds(30));
+        for (var service : List.of(gateway, cluster.require(ServiceType.SENDER))) {
+            String path = "/admin/rate-limit/config";
+            assertEquals(401, get(service, path, null));
+            assertEquals(401, get(service, path, "Bearer invalid"));
+            assertEquals(403, get(service, path, ServiceProcess.bearer(Role.CLIENT)));
+            assertEquals(200, get(service, path, ServiceProcess.bearer(Role.OPERATOR)));
+        }
+        assertEquals(401, get(api(), "/notify/example/trace", null));
+        assertEquals(403, get(api(), "/internal/notify/templates", ServiceProcess.bearer(Role.ADMIN)));
+        assertEquals(403, get(scheduler, "/admin/remind/scan", ServiceProcess.bearer(Role.CLIENT)));
+        assertEquals(404, get(gateway, "/internal/backlog/ready", ServiceProcess.bearer(Role.SERVICE)));
         assertEquals("127.0.0.1:" + gateway.port(), String.join(",", nacos.healthyInstances("notify-gateway")),
                 "网关注册到 Nacos 上的地址");
 

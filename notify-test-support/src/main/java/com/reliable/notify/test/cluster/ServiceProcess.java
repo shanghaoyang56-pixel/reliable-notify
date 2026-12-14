@@ -30,6 +30,12 @@ import java.util.regex.Pattern;
  * 别的服务里的 application.yml 都会被带进来
  */
 public final class ServiceProcess implements AutoCloseable {
+    private static final String TEST_KEY = java.util.Base64.getEncoder().encodeToString(
+            new java.security.SecureRandom().generateSeed(32));
+
+    public static String bearer(com.reliable.notify.security.NotifyAccess.Role role) {
+        return "Bearer " + new com.reliable.notify.security.NotifyAccess(TEST_KEY).issue("compose", role);
+    }
 
     /**
      * Spring Boot 启动完成后打印的那一行。Tomcat 是接入、发送、定时三个服务（Servlet），Netty 是网关（Reactive）
@@ -80,6 +86,7 @@ public final class ServiceProcess implements AutoCloseable {
         Files.createDirectories(logDir);
         Path logFile = logDir.resolve(type.moduleDirectory() + "-" + sequence + ".log");
         ProcessBuilder builder = new ProcessBuilder(command);
+        builder.environment().put("NOTIFY_JWT_KEY", TEST_KEY);
         // 工作目录是仓库根目录：服务启动时读的 .env 在那里
         builder.directory(RepoRoot.path().toFile());
         builder.redirectErrorStream(true);
@@ -176,7 +183,8 @@ public final class ServiceProcess implements AutoCloseable {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(5000);
         factory.setReadTimeout(60_000);
-        return RestClient.builder().baseUrl(baseUri()).requestFactory(factory).build();
+        return RestClient.builder().baseUrl(baseUri()).requestFactory(factory)
+                .defaultHeader("Authorization", bearer(com.reliable.notify.security.NotifyAccess.Role.ADMIN)).build();
     }
 
     public Path logFile() {

@@ -1,5 +1,9 @@
 # 压测
 
+在受信的本地终端用已配置的密钥签发短期 ADMIN 令牌。JMeter 和辅助脚本从环境读取，15 分钟内有效。
+
+    $env:NOTIFY_TOKEN = python tools/notify_token.py ADMIN --subject local-load
+
 用 JMeter 压发送接口，再对账。结论和数字见 [`docs/load-test-report.md`](../docs/load-test-report.md)，这里只讲怎么复现。
 
 ## 准备

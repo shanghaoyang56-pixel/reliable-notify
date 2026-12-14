@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS send_record (
     channel     VARCHAR(16)  NOT NULL COMMENT '渠道：EMAIL / SMS / IN_APP',
     receiver    VARCHAR(255) NOT NULL COMMENT '接收人：邮箱 / 手机号 / 用户ID',
     content     TEXT         NULL COMMENT '最终发出的内容',
-    status      VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED',
+    status      VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED / UNKNOWN',
     fail_reason VARCHAR(512) NOT NULL DEFAULT '' COMMENT '失败原因',
     attempts    INT          NOT NULL DEFAULT 0 COMMENT '实际调用渠道的次数',
     defer_count  INT          NOT NULL DEFAULT 0 COMMENT '被推迟重投的次数：渠道限流、夜间屏蔽。下一次要等多久按它递增',
@@ -141,3 +141,10 @@ CREATE TABLE IF NOT EXISTS patent_fee (
     -- 扫描任务按「未缴费 + 到期日在一个范围内」找记录，走这个索引。InnoDB 的二级索引末尾自带主键，所以游标分页也用得上
     KEY idx_paid_due_date (paid, due_date)
 ) ENGINE = InnoDB COMMENT = '专利年费记录（演示用的业务数据）';
+
+CREATE TABLE IF NOT EXISTS sms_receipt (
+    request_id VARCHAR(64) NOT NULL,
+    record_id BIGINT NOT NULL,
+    accepted_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (request_id, record_id)
+) ENGINE=InnoDB COMMENT='模拟短信供应商受理回执，唯一键即幂等键';

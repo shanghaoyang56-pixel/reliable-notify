@@ -65,6 +65,8 @@ public abstract class IntegrationTestBase {
         // 各个服务模块里的用例直接调用消费方法，不经过 MQ。真的走 MQ 的在 notify-e2e 的链路测试里
         registry.add("notify.send-outbox.scan-interval-ms", () -> "3600000");
         registry.add("notify.outbox.scan-interval-ms", () -> "3600000");
+        registry.add("notify.guard.sample", () -> "false");
+        registry.add("notify.auth.enabled", () -> "false");
         // 夜间屏蔽在测试里默认关掉，否则晚上跑测试时所有通知都会被推迟到第二天早上。
         // 需要验证夜间屏蔽的用例在自己的 @SpringBootTest 里把它打开。
         // 不依赖这几项配置的服务读不到它们也没有影响

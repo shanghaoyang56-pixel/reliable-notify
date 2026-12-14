@@ -43,3 +43,4 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON notify.send_outbox TO 'notify_sender'@'%
 -- 定时服务：提醒任务查 patent_fee，演示用的「新增年费记录」接口往里写
 CREATE USER IF NOT EXISTS 'notify_scheduler'@'%' IDENTIFIED BY 'notify_scheduler';
 GRANT SELECT, INSERT ON notify.patent_fee TO 'notify_scheduler'@'%';
+GRANT SELECT, INSERT ON notify.sms_receipt TO 'notify_sender'@'%';

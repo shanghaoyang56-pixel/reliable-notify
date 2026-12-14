@@ -59,6 +59,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // 基类里夜间屏蔽是关着的；这里再打开同步对照接口，验证它不写库、不进队列
 @SpringBootTest(properties = {
         "notify.send-record.stale-check-interval-ms=3600000",
+        "notify.review.enabled=true",
         "notify.compare.sync-endpoint-enabled=true",
         "rocketmq.name-server=127.0.0.1:19876"
 })
@@ -277,6 +278,58 @@ class SendRecordStateTest extends IntegrationTestBase {
     // ====================================
     // SENDING 超时
     // ====================================
+
+    @Test
+    void acceptedSmsSurvivesMissingSuccessWrite() {
+        OutboxPayload source = message(PHONE);
+        SendRecordDO row = transitionService.createPendingRecord(source.requestId(), "SMS", PHONE);
+        transitionService.markSending(row.getId(), source.requestId());
+        int before = mockSmsChannelHandler.sentCount(PHONE);
+        var send = new com.reliable.notify.sender.channel.SendMessage(row.getId(), source.requestId(), PHONE, "", "test");
+        mockSmsChannelHandler.send(send);
+        // 模拟受理之后中断，故意不执行 markSuccess。再次调用相同供应商键也只记一次。
+        mockSmsChannelHandler.send(send);
+        assertEquals(before + 1, mockSmsChannelHandler.sentCount(PHONE));
+        age(row);
+        when(notifyApiClient.payload(anyString())).thenThrow(new ResourceAccessException("offline"));
+        sendRecordService.resetStaleSending(2);
+        assertEquals("SUCCESS", reload(row).getStatus());
+        assertTrue(lastLog(row).getDetail().contains("回执"));
+        assertEquals(0L, sendOutboxMessageMapper.selectCount(null).longValue());
+    }
+
+    private void age(SendRecordDO row) {
+        sendRecordMapper.update(null, Wrappers.lambdaUpdate(SendRecordDO.class)
+                .eq(SendRecordDO::getId, row.getId())
+                .set(SendRecordDO::getUpdatedAt, LocalDateTime.now().minusMinutes(10)));
+    }
+
+    @Test
+    void staleMailRequiresEvidenceAndCannotBeResolvedTwice() throws Exception {
+        for (boolean accepted : new boolean[]{true, false}) {
+            String request = message(PHONE).requestId();
+            var row = transitionService.createPendingRecord(request, "EMAIL", "review@example.com");
+            int attempt = transitionService.markSending(row.getId(), request);
+            age(row);
+            sendRecordService.resetStaleSending(2);
+            assertEquals("UNKNOWN", reload(row).getStatus());
+            var error = com.reliable.notify.common.ServiceException.class;
+            org.junit.jupiter.api.Assertions.assertThrows(error,
+                    () -> transitionService.resolveUnknown(row.getId(), attempt, accepted, " "));
+            org.junit.jupiter.api.Assertions.assertThrows(error,
+                    () -> transitionService.resolveUnknown(row.getId(), attempt + 1, accepted, "ticket"));
+            metrics.refresh();
+            assertEquals(1.0, meters.get("notify.sender.records.unknown").gauge().value());
+            mockMvc.perform(post("/admin/records/{id}/resolve", row.getId())
+                    .param("attempt", Integer.toString(attempt)).param("accepted", Boolean.toString(accepted))
+                    .contentType("text/plain").content("ticket-123")).andExpect(status().isOk());
+            assertEquals(accepted ? "SUCCESS" : "DEAD", reload(row).getStatus());
+            assertTrue(lastLog(row).getDetail().contains("ticket-123"));
+            org.junit.jupiter.api.Assertions.assertThrows(error,
+                    () -> transitionService.resolveUnknown(row.getId(), attempt, !accepted, "ticket"));
+        }
+        assertEquals(0L, sendOutboxMessageMapper.selectCount(null).longValue());
+    }
 
     @Test
     void testStaleSendingIsResetAndRepublished() {

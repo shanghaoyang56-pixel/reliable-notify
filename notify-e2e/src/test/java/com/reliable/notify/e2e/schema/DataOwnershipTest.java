@@ -46,7 +46,8 @@ class DataOwnershipTest {
             "notify_sender", Map.of(
                     "send_record", List.of("SELECT", "INSERT", "UPDATE"),
                     "send_record_log", List.of("SELECT", "INSERT", "DELETE"),
-                    "send_outbox", List.of("SELECT", "INSERT", "UPDATE", "DELETE")),
+                    "send_outbox", List.of("SELECT", "INSERT", "UPDATE", "DELETE"),
+                    "sms_receipt", List.of("SELECT", "INSERT")),
             "notify_scheduler", Map.of(
                     "patent_fee", List.of("SELECT", "INSERT")));
 
@@ -55,7 +56,7 @@ class DataOwnershipTest {
      */
     private static final List<String> ALL_TABLES = List.of(
             "notify_request", "notify_template", "outbox_message",
-            "send_record", "send_record_log", "send_outbox",
+            "send_record", "send_record_log", "send_outbox", "sms_receipt",
             "patent_fee");
 
     private static final MySQLContainer<?> MYSQL = MySqlServer.get().container();

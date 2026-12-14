@@ -27,6 +27,8 @@ public class MockSmsChannelHandler implements ChannelHandler {
 
     @Resource
     private MockSmsProperties properties;
+    @Resource
+    private SmsReceipts receipts;
 
     private final Random random = new Random();
 
@@ -49,6 +51,9 @@ public class MockSmsChannelHandler implements ChannelHandler {
             throw new InvalidReceiverException("手机号不合法：" + phone);
         }
 
+        // 同步压测没有发送记录，保留每次独立调用的语义。
+        if (message.recordId() != null && receipts.accepted(message.requestId(), message.recordId())) return;
+
         // 2. 模拟供应商的处理耗时
         long delayMs = properties.getDelayMs();
         if (delayMs > 0) {
@@ -64,7 +69,8 @@ public class MockSmsChannelHandler implements ChannelHandler {
         if (random.nextDouble() < properties.getFailRate()) {
             throw new MockSmsProviderException(properties.getFailKind(), phone);
         }
-        // 4. 发送成功，记一笔
+        // 并发请求只有首次受理才计数，持久回执是对账依据。
+        if (message.recordId() != null && !receipts.accept(message.requestId(), message.recordId())) return;
         sentCountByReceiver.computeIfAbsent(phone, key -> new AtomicInteger()).incrementAndGet();
         log.info("[send][短信已发送，recordId: {}，手机号: {}]", message.recordId(), phone);
     }

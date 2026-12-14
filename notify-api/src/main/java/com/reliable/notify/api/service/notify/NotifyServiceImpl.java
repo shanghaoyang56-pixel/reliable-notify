@@ -41,12 +41,15 @@ public class NotifyServiceImpl implements NotifyService {
     private ObjectMapper objectMapper;
     @Resource
     private FaultInjector faultInjector;
+    @Resource
+    private BacklogGuard backlogGuard;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public String send(NotifySendReqVO reqVO) {
         // 1. 校验模板存在。模板决定走哪个渠道，所以要把渠道带回请求里
         NotifyTemplateDO template = validateTemplateExists(reqVO.getTemplateCode());
+        backlogGuard.check(Boolean.TRUE.equals(template.getUrgent()));
         Map<String, Object> params = reqVO.getParams() != null ? reqVO.getParams() : Collections.emptyMap();
 
         // 2. 写 notify_request

@@ -21,7 +21,7 @@ public class SendRecordRespVO {
     @Schema(description = "接收人", example = "zhangsan@example.com")
     private String receiver;
 
-    @Schema(description = "状态：PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED", example = "PENDING")
+    @Schema(description = "状态：PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED / UNKNOWN", example = "PENDING")
     private String status;
 
     @Schema(description = "实际调用渠道的次数", example = "4")

@@ -21,6 +21,8 @@ import org.springframework.web.bind.annotation.RequestBody;
  */
 @FeignClient(name = "notify-sender", configuration = RpcClientConfiguration.class)
 public interface NotifySenderClient {
+    @GetMapping("/internal/backlog/ready")
+    CommonResult<Long> readyBacklog();
 
     /**
      * 一个请求在发送服务那边的链路数据

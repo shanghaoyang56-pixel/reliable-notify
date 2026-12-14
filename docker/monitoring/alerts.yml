@@ -1,0 +1,24 @@
+groups:
+  - name: notify
+    rules:
+      - alert: SenderUnavailable
+        expr: up{job="notify-sender"} == 0
+        for: 1m
+      - alert: SenderSnapshotStale
+        expr: time() - notify_sender_snapshot_timestamp_seconds > 60
+        for: 30s
+      - alert: SenderDeadRecords
+        expr: notify_sender_records_dead > 0
+        for: 30s
+      - alert: SenderRelayBehind
+        expr: notify_sender_outbox_overdue_seconds > 60
+        for: 1m
+      - alert: NotifyAdmissionPaused
+        expr: notify_backlog_blocked == 1
+        for: 10s
+      - alert: NotifyBacklogSampleStale
+        expr: notify_backlog_fresh == 0
+        for: 1m
+      - alert: SenderNeedsReview
+        expr: notify_sender_records_unknown > 0
+        for: 30s

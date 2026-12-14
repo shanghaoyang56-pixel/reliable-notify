@@ -15,6 +15,11 @@
     <description>共享的 DTO、枚举、工具类，以及统一的响应格式和异常处理</description>
 
     <dependencies>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-security</artifactId>
+            <version>${project.version}</version>
+        </dependency>
         <!-- 统一响应、参数校验注解、@RestControllerAdvice 都在这两个 starter 里 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

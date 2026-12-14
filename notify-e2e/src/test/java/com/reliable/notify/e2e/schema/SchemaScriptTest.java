@@ -28,7 +28,7 @@ class SchemaScriptTest {
     void testEveryTableTheCodeUsesIsCreated() {
         // 顺序是 MySQL 按表名排序的结果
         List<String> expected = List.of("notify_request", "notify_template", "outbox_message",
-                "patent_fee", "send_outbox", "send_record", "send_record_log");
+                "patent_fee", "send_outbox", "send_record", "send_record_log", "sms_receipt");
         assertEquals(expected, queryStrings(
                 "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME"));
     }

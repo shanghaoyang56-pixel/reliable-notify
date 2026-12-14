@@ -31,7 +31,7 @@ import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.mail.MailSendException;
-import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.mail.javamail.JavaMailSenderImpl;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.web.client.ResourceAccessException;
 
@@ -86,7 +86,7 @@ class SendRecordConsumeTest extends IntegrationTestBase {
      * 邮件渠道最外层的依赖换成 Mock
      */
     @MockitoBean
-    private JavaMailSender mailSender;
+    private JavaMailSenderImpl mailSender;
 
     /**
      * 到接入服务去补全消息体的那次调用。只有旧格式的消息才会用到，见「拆分之前提交的消息」那一组用例

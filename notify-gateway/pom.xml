@@ -15,6 +15,11 @@
     <description>统一入口：按请求路径把请求转给后面的服务</description>
 
     <dependencies>
+        <dependency>
+            <groupId>com.reliable</groupId>
+            <artifactId>notify-security</artifactId>
+            <version>${project.version}</version>
+        </dependency>
         <!--
           Spring Cloud Gateway（服务端，基于 WebFlux 和 Netty，不是 Spring MVC）。
           版本由父 POM 里的 spring-cloud-dependencies 管理

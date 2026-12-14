@@ -19,7 +19,7 @@ public class SendRecordTraceRespVO {
     @Schema(description = "接收人", example = "zhangsan@example.com")
     private String receiver;
 
-    @Schema(description = "状态：PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED", example = "SUCCESS")
+    @Schema(description = "状态：PENDING / SENDING / SUCCESS / FAILED / DEAD / FILTERED / UNKNOWN", example = "SUCCESS")
     private String status;
 
     @Schema(description = "实际调用渠道的次数。被限流、夜间屏蔽、被频次规则拦下都不算", example = "4")

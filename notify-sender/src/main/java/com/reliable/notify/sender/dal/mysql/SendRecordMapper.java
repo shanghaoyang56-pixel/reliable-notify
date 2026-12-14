@@ -9,6 +9,18 @@ import org.apache.ibatis.annotations.Update;
 import java.util.List;
 
 public interface SendRecordMapper extends BaseMapper<SendRecordDO> {
+    @Update("UPDATE send_record SET status=#{to}, fail_reason=#{reason} WHERE id=#{id} AND status='UNKNOWN' AND attempts=#{attempt}")
+    int resolveUnknown(@Param("id") long id, @Param("attempt") int attempt, @Param("to") String to,
+                       @Param("reason") String reason);
+
+    @Update("""
+            UPDATE send_record SET status=#{to}, fail_reason=#{reason}
+            WHERE id=#{id} AND status='SENDING' AND attempts=#{attempt}
+              AND updated_at < DATE_SUB(NOW(), INTERVAL #{minutes} MINUTE)
+            """)
+    int reconcileStale(@Param("id") long id, @Param("attempt") int attempt, @Param("minutes") int minutes,
+                       @Param("to") String to, @Param("reason") String reason);
+
 
     /**
      * 抢占一条记录：PENDING → SENDING，同时把尝试次数加一。
@@ -109,7 +121,7 @@ public interface SendRecordMapper extends BaseMapper<SendRecordDO> {
     @Update("""
             UPDATE send_record
             SET status = 'DEAD', fail_reason = #{failReason}
-            WHERE id = #{id} AND status IN ('PENDING', 'SENDING')
+            WHERE id = #{id} AND (status = 'PENDING' OR (status='SENDING' AND channel <> 'EMAIL'))
             """)
     int markDead(@Param("id") Long id, @Param("failReason") String failReason);
 

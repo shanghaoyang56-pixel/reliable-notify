@@ -43,8 +43,8 @@ spring:
     hikari:
       # 连接池默认只有 10 个连接。单体时接口、转发器、消费线程共用一个池，10 个不够：压测时消费者一干活，接口就拿不到连接，
       # 10 个并发下接口吞吐从 283 掉到 109（条/秒）。调到 30 之后接口不再被拖慢，数字见 docs/load-test-report.md。
-      # 拆分后消费线程不在这个服务里了，这个值先保持不变，没有重新调过
-      maximum-pool-size: 30
+      # 独立调整接入服务，避免同时改变 Sender 的连接池。
+      maximum-pool-size: ${NOTIFY_API_POOL_SIZE:30}
 
 mybatis-plus:
   configuration:
@@ -71,8 +71,8 @@ notify:
     # 转发器多久扫一次 outbox 表。消息从落库到被投递，平均要等「半个扫描间隔」，这是端到端延迟的主要来源：
     # 压测时每秒提交 80 条，间隔 500 毫秒时端到端 P95 是 1112 毫秒，调成 100 毫秒后是 293 毫秒，接口不受影响
     scan-interval-ms: 100
-    # 一轮最多处理多少条。每轮多出来的那部分花在逐条发 MQ 上，批量越大吞吐越高
-    batch-size: 500
+    # 一轮投递共享事务。批次越大，单次持有连接的时间可能越长。
+    batch-size: ${NOTIFY_API_BATCH_SIZE:500}
     # 投递失败后的退避时间：base、base*2、base*4 ... 封顶 max（单位：秒）
     backoff-base-seconds: 1
     backoff-max-seconds: 30
@@ -92,5 +92,18 @@ springdoc:
 
 logging:
   level:
-    # 想看转发器实际执行的 SQL（包括 FOR UPDATE SKIP LOCKED），保持 debug
-    com.reliable.notify.api.dal.mysql: debug
+    # 临时排查 SQL 时设置 NOTIFY_SQL_LOG_LEVEL=DEBUG
+    com.reliable.notify.api.dal.mysql: ${NOTIFY_SQL_LOG_LEVEL:INFO}
+
+management:
+  server:
+    address: 127.0.0.1
+    port: ${API_METRICS_PORT:0}
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true

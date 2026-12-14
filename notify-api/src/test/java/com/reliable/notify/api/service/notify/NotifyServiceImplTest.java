@@ -58,11 +58,22 @@ class NotifyServiceImplTest {
     private OutboxWriter outboxWriter;
     @Mock
     private FaultInjector faultInjector;
+    @Mock
+    private BacklogGuard backlogGuard;
 
     @BeforeEach
     void setUp() {
         // @Resource 注入的对象在单元测试里不会生效，手动塞进去
         ReflectionTestUtils.setField(notifyService, "objectMapper", new ObjectMapper());
+    }
+
+    @Test
+    public void urgentFlagComesFromTemplate() {
+        var urgent = template();
+        urgent.setUrgent(true);
+        when(notifyTemplateMapper.selectOne(any())).thenReturn(urgent);
+        notifyService.send(reqVO());
+        verify(backlogGuard).check(true);
     }
 
     @Test

@@ -20,6 +20,7 @@
 
     <modules>
         <!-- 共享的 DTO、枚举、工具类 -->
+        <module>notify-security</module>
         <module>notify-common</module>
         <!-- 各模块的测试都要用的公共测试设施，不参与部署 -->
         <module>notify-test-support</module>

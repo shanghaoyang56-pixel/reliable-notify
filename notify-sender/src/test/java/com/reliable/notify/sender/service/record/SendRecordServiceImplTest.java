@@ -140,6 +140,18 @@ class SendRecordServiceImplTest {
     }
 
     @Test
+    void ambiguousSmtpFailureDoesNotTriggerRetry() {
+        givenRequest(List.of(RECEIVER), Map.of());
+        givenTemplate("title", "content");
+        givenExistingRecord(record(RECORD_ID, PENDING));
+        givenMarkSendingSucceeds(RECORD_ID, ATTEMPT);
+        doThrow(new org.springframework.mail.MailSendException("timeout")).when(emailHandler).send(any());
+        sendRecordService.consume(payload());
+        verify(transitionService).markUnknown(RECORD_ID, REQUEST_ID, ATTEMPT);
+        verify(transitionService, never()).markFailure(anyLong(), anyString(), anyInt(), anyBoolean(), anyString());
+    }
+
+    @Test
     public void testConsumeUsesItsOwnAttemptForEveryTransition() {
         // 这是第 4 次尝试：抢占拿到 4 号，之后改状态带的都必须是 4。
         // 号不对的写入会被数据库拒绝，这正是它要挡的情况（见 SendRecordFencingTest）

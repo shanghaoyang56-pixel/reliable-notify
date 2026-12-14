@@ -206,6 +206,11 @@ public class SendRecordServiceImpl implements SendRecordService {
             sendRecordMapper.updateContent(record.getId(), content);
             handler.send(new SendMessage(record.getId(), requestId, receiver, title, content));
         } catch (Exception ex) {
+            if (channel == Channel.EMAIL && ex instanceof org.springframework.mail.MailSendException mail
+                    && !connectionRefused(mail)) {
+                transitionService.markUnknown(record.getId(), requestId, attempt);
+                return Outcome.UNCERTAIN;
+            }
             // 6. 失败：先把频次名额还回去（没有发出去，不该占着名额），再给错误分类。
             //    可重试的退回 PENDING 等 RocketMQ 重新投递；不可重试的直接标 FAILED
             ticket.release();
@@ -340,6 +345,9 @@ public class SendRecordServiceImpl implements SendRecordService {
             if (record == null) {
                 continue;
             }
+            if (transitionService.reconcileStale(record, staleMinutes)) {
+                continue;
+            }
             // 2. 重新投递要有这条通知的内容，向接入服务取。接入服务不在线时这一条这一轮不重置，下一轮再试：
             //    记录还是 SENDING，下一轮还会被查出来，不会漏
             OutboxPayload payload;
@@ -367,10 +375,23 @@ public class SendRecordServiceImpl implements SendRecordService {
         return reset;
     }
 
-    /**
-     * 处理一个接收人之后的结果
-     */
+    // 只有明确未建立连接时才自动重试。响应超时可能发生在 SMTP 已受理之后。
+    private static boolean connectionRefused(org.springframework.mail.MailSendException mail) {
+        var failures = mail.getFailedMessages().values();
+        return failures.isEmpty() ? hasConnectFailure(mail)
+                : failures.stream().allMatch(SendRecordServiceImpl::hasConnectFailure);
+    }
+
+    private static boolean hasConnectFailure(Throwable failure) {
+        for (int depth = 0; failure != null && depth < 16; depth++, failure = failure.getCause()) {
+            if (failure instanceof java.net.ConnectException) return true;
+        }
+        return false;
+    }
+
+    /** 处理一个接收人之后的结果 */
     private enum Outcome {
+        UNCERTAIN,
 
         /**
          * 这次发送成功了

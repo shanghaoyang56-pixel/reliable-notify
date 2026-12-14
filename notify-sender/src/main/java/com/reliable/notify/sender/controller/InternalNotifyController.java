@@ -27,6 +27,13 @@ import static com.reliable.notify.common.CommonResult.success;
 @RestController
 @RequestMapping("/internal")
 public class InternalNotifyController {
+    @Resource
+    private com.reliable.notify.sender.service.record.SenderMetrics senderMetrics;
+
+    @GetMapping("/backlog/ready")
+    public CommonResult<Long> readyBacklog() {
+        return success(senderMetrics.readyBacklog());
+    }
 
     @Resource
     private SendTraceService sendTraceService;

@@ -99,6 +99,6 @@ class MockSmsChannelHandlerTest {
     }
 
     private static SendMessage message(String phone) {
-        return new SendMessage(1L, "request-1", phone, "", "【专利平台】您好");
+        return new SendMessage(null, null, phone, "", "【专利平台】您好");
     }
 }

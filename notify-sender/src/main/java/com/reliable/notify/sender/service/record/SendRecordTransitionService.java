@@ -64,6 +64,45 @@ public class SendRecordTransitionService {
     @Resource
     private Clock clock;
     @Resource
+    private com.reliable.notify.sender.channel.SmsReceipts receipts;
+
+    @Transactional(rollbackFor = Exception.class)
+    public boolean reconcileStale(SendRecordDO record, int minutes) {
+        boolean sms = "SMS".equals(record.getChannel());
+        if (sms && !receipts.accepted(record.getRequestId(), record.getId())) return false;
+        String to = sms ? SUCCESS.name() : SendRecordStatus.UNKNOWN.name();
+        String detail = sms ? "短信回执已确认受理，补记成功" : "发送超时，渠道结果不确定，暂停重发";
+        if (sendRecordMapper.reconcileStale(record.getId(), record.getAttempts(), minutes, to,
+                sms ? "" : detail) != 0) {
+            insertLog(record.getId(), record.getRequestId(), SENDING.name(), to, detail);
+        }
+        // 并发状态已变化时也不能继续走旧的重发分支。
+        return true;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void markUnknown(Long id, String requestId, int attempt) {
+        String reason = "SMTP 未能确认受理结果，等待人工核查";
+        if (sendRecordMapper.finishSending(id, "UNKNOWN", reason, attempt) != 0) {
+            insertLog(id, requestId, SENDING.name(), "UNKNOWN", reason);
+        }
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void resolveUnknown(long id, int attempt, boolean accepted, String evidence) {
+        if (evidence == null || evidence.isBlank() || evidence.length() > 300) {
+            throw new ServiceException(ErrorCode.BAD_REQUEST, "请提供 1 到 300 字的核查依据");
+        }
+        SendRecordDO record = sendRecordMapper.selectById(id);
+        if (record == null) throw new ServiceException(ErrorCode.NOT_FOUND);
+        String to = accepted ? SUCCESS.name() : DEAD.name();
+        if (sendRecordMapper.resolveUnknown(id, attempt, to, accepted ? "" : "核实未受理，可人工补偿") != 1) {
+            throw new ServiceException(ErrorCode.STATE_CONFLICT, "记录状态或尝试次数已变化");
+        }
+        insertLog(id, record.getRequestId(), "UNKNOWN", to, "人工核查：" + evidence);
+    }
+
+    @Resource
     private ApplicationEventPublisher events;
 
     /**
@@ -219,6 +258,10 @@ public class SendRecordTransitionService {
      */
     @Transactional(rollbackFor = Exception.class)
     public boolean markDead(SendRecordDO record) {
+        if ("EMAIL".equals(record.getChannel()) && SENDING.name().equals(record.getStatus())) {
+            markUnknown(record.getId(), record.getRequestId(), record.getAttempts());
+            return false;
+        }
         String reason = "重试次数耗尽，消息进入死信队列";
         if (record.getFailReason() != null && !record.getFailReason().isEmpty()) {
             reason += "。最后一次失败：" + record.getFailReason();
@@ -251,7 +294,7 @@ public class SendRecordTransitionService {
 
     /**
      * SENDING 超时：重置为 PENDING，并写一条 send_outbox 消息把它重新发一遍。
-     * 只有「刚好发完、还没来得及改状态就崩溃」的情况会走到这里，所以极小概率会重复发送，这是可以接受的代价。
+     * 仅用于尚无受理回执的模拟短信。并发到达的旧调用由供应商幂等键兜底。
      * 重置之后原来的线程如果又回来改状态，会因为号对不上被拒绝，见类上的说明
      *
      * @param payload 这个请求最初提交时的消息体，由调用方从接入服务取回来
@@ -259,7 +302,9 @@ public class SendRecordTransitionService {
      */
     @Transactional(rollbackFor = Exception.class)
     public boolean resetStaleSending(Long recordId, int staleMinutes, OutboxPayload payload) {
-        int updated = sendRecordMapper.casStatus(recordId, SENDING.name(), PENDING.name(),
+        SendRecordDO current = sendRecordMapper.selectById(recordId);
+        if (current == null || !"SMS".equals(current.getChannel())) return false;
+        int updated = sendRecordMapper.reconcileStale(recordId, current.getAttempts(), staleMinutes, PENDING.name(),
                 "SENDING 超过 " + staleMinutes + " 分钟没有结果，疑似消费者在发送途中崩溃");
         if (updated == 0) {
             return false;
