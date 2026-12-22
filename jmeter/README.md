@@ -1,6 +1,6 @@
 # 压测
 
-在受信的本地终端用已配置的密钥签发短期 ADMIN 令牌。JMeter 和辅助脚本从环境读取，15 分钟内有效。
+在受信的本地终端用已配置的密钥签发短期 ADMIN 令牌。JMeter 和辅助脚本从环境读取，15 分钟内有效；要连着跑好几组的话，每组开始前重新签一个。
 
     $env:NOTIFY_TOKEN = python tools/notify_token.py ADMIN --subject local-load
 
@@ -10,13 +10,12 @@
 
 1. 装 JMeter 5.6.3（解压即用），设置环境变量 `JMETER_HOME` 指向安装目录。
 2. 启动中间件：`docker compose up -d`。
-3. 启动应用。关掉夜间屏蔽和提醒任务，免得压测的时间点影响结果；要压同步对照接口的话再把对照接口打开：
-
-   ```bash
-   mvn spring-boot:run "-Dspring-boot.run.arguments=--notify.quiet-hours.enabled=false --notify.remind.cron=- --notify.compare.sync-endpoint-enabled=true"
-   ```
-
+3. 按 README「快速开始」启动四个服务（网关、接入、发送、定时），入口是网关的 9100 端口。启动参数和环境变量与那里相同。
 4. 需要 Python 3（只用标准库）和 docker 命令。**不要在跑 `mvn test -Dcompose=true` 的同时压测**，两边用的是同一套环境。
+
+压测期间关掉夜间屏蔽和提醒任务，免得压测的时间点影响结果：发送服务带 `--notify.quiet-hours.enabled=false` 启动，定时服务带 `--notify.remind.cron=-` 启动（启动参数优先于 Nacos 上的配置）。要压同步对照接口的话，再给发送服务加上 `--notify.compare.sync-endpoint-enabled=true`。发送服务只起一个实例：脚本通过网关调配置接口来确认「配置已经生效」，网关每次只把请求转给其中一个实例，实例多了就确认不全。
+
+渠道限流和 mock 短信的耗时改在 Nacos 上（`notify-sender.yaml`），脚本发布之后会等发送服务报告新配置生效了再开始压，压完等消息全部发完再恢复。
 
 ## 跑一组
 
@@ -48,7 +47,33 @@ python jmeter/run.py --name async-sms-slow --template PATENT_FEE_DUE_SMS --threa
 | `--tps` | 目标提交速率（条/秒），`0` 表示不限速 |
 | `--rate-limit off` | 压测期间关掉渠道限流，等这一组的消息全部发完再恢复 |
 | `--sms-delay` | 压测期间把 mock 短信的处理耗时改成多少毫秒，模拟下游渠道变慢，跑完恢复 |
+| `--port` | 压哪个端口，默认是网关的 9100 |
+| `--admin-port` | 管理接口在哪个端口，默认和 `--port` 相同。绕过网关直接压接入服务时（`--port 9101`），管理接口在发送服务上，要写 `--admin-port 9102` |
 | `--note` | 备注，写进结果 |
+
+## 和单体版对比
+
+单体版在标签 `v1-monolith` 里，用它自己带的这份脚本压（那一版还没有网关和令牌，改配置走的是 `PUT /admin/*/config`）。同一个 compose 环境就能跑，不用另外起中间件，但**不能和微服务版同时跑**：两边用的是同一个消费组。
+
+```powershell
+git worktree add ..\reliable-notify-v1 v1-monolith      # 在仓库根目录执行，把单体版检出到旁边的目录
+mvn -DskipTests package -f ..\reliable-notify-v1\pom.xml
+java -jar ..\reliable-notify-v1\target\reliable-notify-0.1.0-SNAPSHOT.jar `
+  --spring.datasource.username=root --spring.datasource.password=root `
+  --notify.quiet-hours.enabled=false --notify.remind.cron=-
+```
+
+单体版的数据库账号 `notify` 在现在的初始化脚本里已经没有了（拆分后每个服务一个账号），所以这里直接用 root。启动之后在 `..\reliable-notify-v1` 目录下执行它的 `jmeter\run.py`，参数和微服务版一模一样。
+
+**怎么比才靠得住。** 这台开发机上同一个场景两次运行的差别能到 30% 以上：一次请求的时间主要是等数据库提交落盘，磁盘一忙整个数字就变；机器上别的程序跑测试也会带偏。刚启动的几分钟还明显偏慢，微服务版偏得更多：这台机器内存超卖，Docker 虚拟机的内存大部分被换到了页面文件，数据库的热页要靠负载慢慢换回来。12 月 22 日那次的对比是这样做的：
+
+1. 两个版本交替跑，各跑几轮（每一轮之前都把另一个版本停掉、自己重新启动）。
+2. 每一轮先压一组 20 秒的，结果丢弃。`run.py` 自带的预热只发一条请求，刚启动的前几十秒仍然明显偏慢。
+3. 报告里每一档列出各轮的样本，不取最好的一次。
+4. 要拿来做结论的那一遍，每个版本先持续压 5 分钟以上，全部丢弃，再正式跑（报告里叫「稳定下来的对比」）。
+5. 压同步对照接口的那几组带 `--path /notify/send-sync`。在 Git Bash 里要先执行 `export MSYS_NO_PATHCONV=1`，否则这个参数会被自动改写成一个 Windows 路径（前面被加上 Git 的安装目录），请求全部失败。PowerShell 里没有这个问题。
+
+对比的结果见[压测报告](../docs/load-test-report.md#微服务版与单体版对比)。
 
 ## 每组压测做了什么
 

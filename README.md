@@ -7,14 +7,56 @@
 - 接口只做一件事：在一个本地事务里写业务请求和待投递消息（本地消息表，也就是 Outbox），然后立即返回
 - 投递到 RocketMQ、发送、失败重试、死信、人工补偿都在后台异步进行
 - 支持邮件、短信（mock 渠道，延迟和失败率可配置）、定时提醒、渠道限流、频次去重、夜间屏蔽，每条消息的全链路状态可查
+- 按数据所有权拆成网关、接入、发送、定时四个服务，服务之间按服务名互相发现，由网关统一对外
 
-技术栈：Java 17 · Spring Boot 3 · RocketMQ 5 · MySQL 8 · Redis / Redisson · Docker Compose · JUnit 5 · JMeter
+技术栈：Java 17 · Spring Boot 3 · Spring Cloud Gateway / OpenFeign / Sentinel · Nacos · RocketMQ 5 · MySQL 8 · Redis / Redisson · Docker Compose · JUnit 5 · JMeter
 
 ## 架构
 
+四个 Spring Boot 应用。对外只有网关一个入口，另外三个是业务服务，每个服务只读写自己名下的表：
+
 ```mermaid
 flowchart LR
-    subgraph sync["同步：接口线程"]
+    CLIENT["业务方<br/>管理后台"] --> GW["网关<br/>notify-gateway"]
+
+    GW -->|"按路径转发<br/>校验令牌和角色"| API["接入服务<br/>notify-api"]
+    GW -->|"按路径转发"| SENDER["发送服务<br/>notify-sender"]
+    GW -->|"按路径转发"| SCHED["定时服务<br/>notify-scheduler"]
+
+    SCHED -->|"提交提醒"| API
+    API -->|"取发送记录"| SENDER
+    SENDER -.->|"取模板、取消息体"| API
+    SCHED -.->|"触发清理"| API
+    SCHED -.->|"触发清理"| SENDER
+
+    API --> MQ[["RocketMQ"]]
+    MQ --> SENDER
+    SENDER --> CHANNEL["渠道<br/>邮件、mock 短信"]
+
+    NACOS[("Nacos<br/>注册中心、配置中心")] -.- GW
+    NACOS -.- API
+    NACOS -.- SENDER
+    NACOS -.- SCHED
+    REDIS[("Redis")] -.- SENDER
+    REDIS -.- SCHED
+```
+
+实线是同步调用，虚线只在少数情况下发生。除了网关转发，服务之间的调用都走 OpenFeign，按服务名到 Nacos 查对方的实例。接入服务不依赖 Redis。
+
+| 服务 | 端口 | 做什么 | 名下的表 | 数据库账号 |
+| --- | --- | --- | --- | --- |
+| notify-gateway | 9100 | 唯一对外的入口：按路径转发，校验令牌和角色 | 不连数据库 | 无 |
+| notify-api | 9101 | 受理通知、写 Outbox 并投递到 RocketMQ、链路查询、积压保护 | `notify_request`、`outbox_message`、`notify_template`（只读） | `notify_api` |
+| notify-sender | 9102 | 消费消息、调渠道、幂等状态机、限流、频次去重、夜间屏蔽、死信与人工补偿 | `send_record`、`send_record_log`、`send_outbox`、`sms_receipt` | `notify_sender` |
+| notify-scheduler | 9103 | 到期提醒扫描、触发过期数据清理 | `patent_fee` | `notify_scheduler` |
+
+「一个服务只能读写自己名下的表」不是靠约定，是数据库强制的：每个服务用自己的账号连同一个 MySQL，账号的权限由 [`sql/03_accounts.sql`](sql/03_accounts.sql) 里的 `GRANT` 决定。哪个服务的代码里残留了跨表的访问，一执行就会被数据库拒绝。所以服务之间要对方的数据，只能调对方的接口。
+
+一条通知从提交到发出去，数据是这样流转的：
+
+```mermaid
+flowchart LR
+    subgraph sync["接入服务：接口线程"]
         API["POST /notify/send"]
         REQ[("notify_request")]
         OUT[("outbox_message")]
@@ -22,35 +64,38 @@ flowchart LR
         API --> OUT
     end
 
-    subgraph async["异步：后台"]
-        RELAY["转发器<br/>定时扫 outbox"]
-        MQ[["RocketMQ"]]
+    subgraph relay["接入服务：后台"]
+        RELAY["Outbox 转发器<br/>定时扫 outbox_message"]
+        RELAY -->|"投递"| MQ[["RocketMQ"]]
+    end
+
+    subgraph async["发送服务：后台"]
+        MQX[["RocketMQ"]]
         CONSUMER["消费者"]
         REC[("send_record")]
+        SOUT[("send_outbox")]
+        SRELAY["转发器<br/>定时扫 send_outbox"]
         EMAIL["邮件<br/>Mailpit"]
         SMS["短信<br/>mock 渠道"]
         DLQ[["死信队列"]]
         DLQC["死信消费者"]
-        RELAY -->|"投递"| MQ
-        MQ -->|"消费"| CONSUMER
+        MQX -->|"消费"| CONSUMER
         CONSUMER --> REC
         CONSUMER --> EMAIL
         CONSUMER --> SMS
-        MQ -.->|"重试耗尽"| DLQ
+        CONSUMER -->|"推迟、补偿"| SOUT
+        SRELAY -->|"到点重新投递"| MQX
+        MQX -.->|"重试耗尽"| DLQ
         DLQ --> DLQC
         DLQC -->|"标 DEAD"| REC
     end
 
-    RETRY["POST /admin/records/{id}/retry"] -->|"重新写 outbox"| OUT
-    REMIND["定时提醒任务"] -->|"调用发送接口"| API
-    REDIS[("Redis")] --- RELAY
-    REDIS --- CONSUMER
-    TRACE["GET /notify/{requestId}/trace"] --- REQ
-    TRACE --- OUT
-    TRACE --- REC
+    RETRY["POST /admin/records/{id}/retry"] -->|"重新写 send_outbox"| SOUT
 ```
 
-接口线程只碰 MySQL，不碰 MQ 和渠道，所以 MQ 宕机、渠道变慢都不会拖慢接口。「同步」框里的部分在请求线程里完成，其余全部在后台异步进行；任何一步失败，消息都还留在数据库或 MQ 里。
+接口线程只碰 MySQL，不碰 MQ 和渠道，所以 MQ 宕机、渠道变慢都不会拖慢接口。第一个框里的部分在请求线程里完成，其余全部在后台异步进行；任何一步失败，消息都还留在数据库或 MQ 里。
+
+被限流、被夜间屏蔽推迟的消息，以及人工补偿、超时重发的消息，由发送服务写进它自己的 `send_outbox`，到点再投递一次。单体版只有一张 `outbox_message`；拆分后这张表归接入服务，发送服务写不了，所以另建了一张。
 
 ## 快速开始
 
@@ -75,6 +120,14 @@ $token = python tools/notify_token.py OPERATOR --subject local-ops
 Invoke-RestMethod http://127.0.0.1:9100/admin/rate-limit/config -Headers @{Authorization="Bearer $token"}
 ```
 
+- 四个服务启动时都会到 Nacos 注册，互相按服务名找到对方。所以要先 `docker compose up -d`，再启动服务。
+- Nacos 控制台在 <http://localhost:18448>，能看到四个服务的实例。发送服务的渠道限流、夜间屏蔽、mock 短信配置也在里面（`notify-sender.yaml`），在控制台里改完发布，所有发送服务实例不用重启就会生效。第一次启动环境时，一次性容器 `nacos-config-init` 会把 [`docker/nacos/config/`](docker/nacos/config) 下的默认配置发布进去；只在这份配置还不存在时才发布，不会覆盖后来在控制台里改过的值。
+- 服务的 JVM 时区要和 MySQL 的时区一致。应用按 JVM 的时钟决定「什么时候重试」，按 MySQL 的 `NOW()` 判断「到没到时间」，夜间屏蔽的时段、提醒的日期也都按 JVM 时区算。compose 里的 MySQL 是北京时间（`+08:00`），所以在别的时区的机器上、或者默认是 UTC 的容器里启动服务时，要加上 `-Duser.timezone=Asia/Shanghai`。
+- 本地收件箱（Mailpit）：<http://localhost:8025>。它默认只保留最新的 500 封邮件。
+- 对外的端口只有网关的 9100，另外三个服务的端口（9101 到 9103）不用对外。想改端口，把 `.env.example` 复制成 `.env` 再改。
+- 环境启动时，一次性容器 `rocketmq-topic-init` 会把应用用到的 Topic 预先建好，建完就退出。不预建的话，全新环境里的第一条通知要多等二十多秒才开始处理：消费者启动时查不到还不存在的 Topic，要等 RocketMQ 的下一次路由刷新。实测全新环境里启动应用后立刻提交一条通知，从提交到发送成功是 1.3 到 1.7 秒，预建之前是 21 秒多。
+- 主 Topic 在环境启动后 10 到 16 秒建好，通常比把四个服务启动起来快。想确定它已经跑完，先执行 `docker compose wait rocketmq-topic-init`，它会等到容器退出并打印退出码，0 表示成功。
+
 ### 身份与权限
 
 | 角色 | 可执行操作 |
@@ -88,24 +141,25 @@ Invoke-RestMethod http://127.0.0.1:9100/admin/rate-limit/config -Headers @{Autho
 
 用户令牌有效期 15 分钟，Feign 自动签发的服务令牌有效期 60 秒。仅在受信环境使用签发脚本，业务调用者只持有令牌。共享密钥的持有者可签发任意角色，当前未提供单令牌撤销。生产部署前应隔离签发权、启用 TLS 并配置密钥轮换。测试集群使用临时随机密钥，普通 MockMvc 业务测试通过测试配置关闭服务过滤器。
 
-- 本地收件箱（Mailpit）：<http://localhost:8025>。它默认只保留最新的 500 封邮件
-- 应用端口默认是 9100。想改端口，把 `.env.example` 复制成 `.env` 再改
-- 环境启动时，一次性容器 `rocketmq-topic-init` 会把应用用到的 Topic 预先建好，建完就退出。不预建的话，全新环境里的第一条通知要多等二十多秒才开始处理：消费者启动时查不到还不存在的 Topic，要等 RocketMQ 的下一次路由刷新。实测全新环境里启动应用后立刻提交一条通知，从提交到发送成功是 1.3 到 1.7 秒，预建之前是 21 秒多。
-- 主 Topic 在环境启动后 10 到 16 秒建好，通常比 `mvn spring-boot:run` 把应用启动起来快。想确定它已经跑完，先执行 `docker compose wait rocketmq-topic-init`，它会等到容器退出并打印退出码，0 表示成功。
-
 ### 接口一览
 
-| 接口 | 作用 |
-| --- | --- |
-| `POST /notify/send` | 提交通知，立即返回 `requestId` |
-| `GET /notify/{requestId}/trace` | 查一条通知的全链路：请求、outbox 消息、每个接收人的发送记录和状态变更历史 |
-| `POST /admin/records/{id}/retry` | 人工补偿一条 `DEAD` 的发送记录 |
-| `POST /admin/remind/items` | 新增一条专利年费记录（演示用的业务数据） |
-| `POST /admin/remind/scan` | 立即扫描一次到期提醒。平时每天 9 点自动扫 |
-| `GET` / `PUT /admin/rate-limit/config` | 查看、修改渠道限流，立即生效 |
-| `GET` / `PUT /admin/quiet-hours/config` | 查看、修改夜间屏蔽时段，立即生效 |
-| `GET` / `PUT /admin/mock-sms/config` | 查看、修改 mock 短信渠道的延迟和失败率，用来演示重试和死信 |
-| `GET` / `DELETE /admin/mock-sms/sent-counts` | 查看每个接收人实际收到了几条短信 / 清空计数 |
+都从网关（9100 端口）访问。「角色」一列是调用它所需的最小角色。
+
+| 接口 | 作用 | 角色 |
+| --- | --- | --- |
+| `POST /notify/send` | 提交通知，立即返回 `requestId` | 任意（CLIENT 即可） |
+| `GET /notify/{requestId}/trace` | 查一条通知的全链路：请求、outbox 消息、每个接收人的发送记录和状态变更历史 | OPERATOR |
+| `POST /admin/records/{id}/retry` | 人工补偿一条 `DEAD` 的发送记录 | OPERATOR |
+| `GET /admin/rate-limit/config` | 查看渠道限流当前生效的值 | OPERATOR |
+| `GET /admin/quiet-hours/config` | 查看夜间屏蔽当前生效的值 | OPERATOR |
+| `GET /admin/mock-sms/config` | 查看 mock 短信渠道当前生效的延迟和失败率 | OPERATOR |
+| `POST /admin/remind/items` | 新增一条专利年费记录（演示用的业务数据） | ADMIN |
+| `POST /admin/remind/scan` | 立即扫描一次到期提醒。平时每天 9 点自动扫 | ADMIN |
+| `GET` / `DELETE /admin/mock-sms/sent-counts` | 查看每个接收人实际收到了几条短信 / 清空计数。计数是每个发送服务实例各记各的，直连该实例的端口查 | ADMIN |
+| `POST /admin/records/{id}/resolve` | 人工核查一条 `UNKNOWN` 的记录，默认关闭，见「渠道回执与人工核查」 | ADMIN |
+| `POST /notify/send-sync` | 同步对照接口，只用于压测，发送服务带 `--notify.compare.sync-endpoint-enabled=true` 启动时才有 | ADMIN |
+
+配置只在 Nacos 里改，这几个 `/admin/*/config` 接口只能查看。直连服务的端口时还有一类 `/internal/**` 接口，只在服务之间调用（例如定时服务向接入服务取模板、接入服务向发送服务取发送记录），网关不转发，拿服务令牌也不能从网关访问。
 
 ## 核心设计与取舍
 
@@ -116,7 +170,7 @@ Invoke-RestMethod http://127.0.0.1:9100/admin/rate-limit/config -Headers @{Autho
 做法是发送接口在**同一个本地事务**里写两张表：`notify_request`（业务请求）和 `outbox_message`（待投递的消息），提交后立即返回。转发器在后台定时把 `outbox_message` 里 `NEW` 状态的行投递到 RocketMQ，成功后改成 `SENT`；投递失败就退避后重试，消息一直留在表里。
 
 - **多实例怎么不重复投递**：多个转发器用 `SELECT … FOR UPDATE SKIP LOCKED` 各认领各的行，被认领的行锁到事务提交，不需要分布式锁。
-- **转发器的事务用读已提交**：数据库默认的可重复读下，这个范围查询还会锁住扫描范围边缘的间隙。转发器要一边发 MQ 一边持有这些锁，接口往同一张表插入新行时只能等它提交。压测时量到接口 P95 被拖到 300 毫秒以上，改成读已提交后是 56 毫秒，见 [`OutboxServiceImpl`](src/main/java/com/reliable/notify/service/outbox/OutboxServiceImpl.java) 上的注释和[压测报告](docs/load-test-report.md)。
+- **转发器的事务用读已提交**：数据库默认的可重复读下，这个范围查询还会锁住扫描范围边缘的间隙。转发器要一边发 MQ 一边持有这些锁，接口往同一张表插入新行时只能等它提交。压测时量到接口 P95 被拖到 300 毫秒以上，改成读已提交后是 56 毫秒，见 [`OutboxServiceImpl`](notify-api/src/main/java/com/reliable/notify/api/service/outbox/OutboxServiceImpl.java) 上的注释和[压测报告](docs/load-test-report.md)。
 - **代价是「至少一次」**：MQ 发成功、还没改成 `SENT` 时进程崩溃，重启后会再发一遍。所以消费端必须幂等（下一节）。
 - **为什么不用 RocketMQ 事务消息**：事务消息省掉一张表和一次轮询，但和 RocketMQ 绑定，消息进了 Broker 就查不到也改不了。本地消息表和 MQ 无关，状态在自己的库里，可查、可补偿，也更好写测试。
 
@@ -147,6 +201,8 @@ Invoke-RestMethod http://127.0.0.1:9100/admin/rate-limit/config -Headers @{Autho
 模板编码必须放进 `biz_key`：同一条年费提醒的邮件和短信是两个请求，不带它两条请求会撞唯一索引，负责人只能收到其中一种。
 
 `patent_fee` 是演示用的业务表。真实项目里它属于业务系统，扫描任务也在业务系统里，只是通过发送接口提交通知。
+
+定时服务不直接写通知相关的表：每条提醒都是调用接入服务的发送接口，和手工提交通知走同一个入口，「写请求、写 outbox」仍然在接入服务的一个本地事务里完成。接入服务不可用时，这一轮没提交成功的提醒留到下一轮再生成（见上面「漏了下次补发」）。调用有超时，也有熔断：接入服务卡住时，定时线程最多等满 5 次超时（30 秒窗口内），之后这一轮直接结束，不会被一直占着。
 
 ### 5. 限流与频次去重
 
@@ -179,59 +235,136 @@ Invoke-RestMethod http://127.0.0.1:9100/admin/rate-limit/config -Headers @{Autho
 
 ### 7. 过期数据：保留 30 天，分批删除
 
-outbox 消息投递成功以后就没用了，状态变更日志也只在查链路时才用到。两张表只增不减，时间长了扫描变慢、磁盘也被占满，所以每天凌晨 3 点半清理一次。
+outbox 消息投递成功以后就没用了，状态变更日志也只在查链路时才用到。这几张表只增不减，时间长了扫描变慢、磁盘也被占满，所以每天凌晨 3 点半清理一次。
 
-| 表 | 删什么 | 留什么 |
-| --- | --- | --- |
-| `outbox_message` | 30 天前就已经投递成功（`SENT`）的消息 | 还没投递的（`NEW`）一条都不碰，不管多旧 |
-| `send_record_log` | 30 天前的日志 | 30 天内的 |
-| `send_record` | 不删 | 全部。每条通知的最终状态在这里，查链路时主体还得在，只是很老的记录查不到逐次的状态变更了 |
+| 表 | 归谁 | 删什么 | 留什么 |
+| --- | --- | --- | --- |
+| `outbox_message` | 接入服务 | 30 天前就已经投递成功（`SENT`）的消息 | 还没投递的（`NEW`）一条都不碰，不管多旧 |
+| `send_outbox` | 发送服务 | 30 天前就已经投递成功（`SENT`）的消息 | 还没投递的（`NEW`）一条都不碰，哪怕它的投递时间在很远的将来 |
+| `send_record_log` | 发送服务 | 30 天前的日志 | 30 天内的 |
+| `send_record` | 发送服务 | 不删 | 全部。每条通知的最终状态在这里，查链路时主体还得在，只是很老的记录查不到逐次的状态变更了 |
 
 保留天数和下面提到的几个数字都在 `notify.cleanup` 下配置。
 
 **为什么分批删。** 一张表里积压了几百万行过期数据时，一条 `DELETE` 删完就是一个大事务：undo log 很大，锁持有的时间很长，主从延迟也会被拉大。所以每一批只删 1000 条，一批一个短事务，只做「查出这一批的 id」「按 id 删除」两条语句；批与批之间停 200 毫秒，给正常的读写留出空隙。某一批没删满，说明过期的已经删完。一轮里每张表最多删 1000 批，也就是 100 万条，还剩的留到下一轮，免得积压很多的时候一轮跑太久。
 
-**不影响投递。** 一轮清理可能要跑几分钟。Spring 的定时任务默认共用一条调度线程，转发器每 100 毫秒就要在它上面跑一轮，清理要是占着它，这期间消息就投递不出去。所以清理任务只负责按时触发，真正的删除在它自己的线程里做。
+**不影响投递。** 一轮清理可能要跑几分钟。Spring 的定时任务默认共用一条调度线程，转发器每 100 毫秒就要在它上面跑一轮，清理要是占着它，这期间消息就投递不出去。所以清理任务只负责按时触发，真正的删除在各自的线程里做。
+
+**清理由定时服务触发，各服务删自己的表。** 定时服务的账号读写不了 `outbox_message`、`send_record_log`、`send_outbox`，所以它只算好截止时间，通过内部接口通知接入服务和发送服务，由这两个服务各自在自己的线程里分批删除。哪一边暂时联系不上，这一轮就跳过它，下一轮再清。
 
 **多实例不会重复清理。** 和定时提醒一样用 Redisson 锁，同一时刻只有一个实例在清理。就算 Redis 不可用、没加上锁也不会出错：删除是按 id 进行的，两个实例删到同一批时，后删的那个删到 0 行。
 
 **索引。** 找过期的日志靠 `send_record_log` 上的 `idx_created_at`，过期的 outbox 消息用现有的 `idx_status_next_retry` 就能定位。前一个索引是和清理任务一起加进建表脚本的，在此之前初始化过的库要手工补一个：`ALTER TABLE send_record_log ADD INDEX idx_created_at (created_at);`
 
+## 从单体到微服务的演进
+
+单体版保留在标签 `v1-monolith` 里，想看拆分之前的代码和文档：
+
+```bash
+git switch --detach v1-monolith
+```
+
+### 为什么拆
+
+三个原因，说的是同一件事：受理通知和发送通知，该用不一样的方式扩容、隔离和发布。
+
+- **发送服务需要单独扩容。** 受理通知只是写两张表，一个实例每秒能接几百条；发送要消费 MQ、调渠道，慢得多（短信渠道每条处理 50 毫秒，邮件要走 SMTP）。积压的时候需要加的是发送服务的实例，受理这一侧并不缺资源。单体里两者在同一个进程里，要扩只能一起扩，受理接口的连接池和 20 个消费线程还要互相争抢。
+- **渠道故障要隔离。** 邮件服务器卡住、短信商超时，受影响的只该是发送服务。拆开之后渠道再慢，受理接口照常写完库就返回；发送服务的进程出了问题，接入服务已经受理的通知都还在 `outbox_message` 里，等它恢复后接着发。
+- **发布节奏不同。** 加一个渠道只发布发送服务，改提醒规则只发布定时服务，受理接口不受影响。单体里任何一处改动都要整个应用重启。
+
+### 怎么拆：按数据所有权划边界
+
+先定「每张表归谁」，服务边界是从这里推出来的，不是按技术分层拆的：
+
+| 归属 | 表 | 由所有权决定的职责 |
+| --- | --- | --- |
+| 接入服务 | `notify_request`、`outbox_message`、`notify_template` | 受理通知、Outbox 转发、积压保护 |
+| 发送服务 | `send_record`、`send_record_log`、`send_outbox`、`sms_receipt` | 消费、幂等状态机、限流、去重、补偿 |
+| 定时服务 | `patent_fee` | 提醒扫描；清理只负责触发 |
+
+边界靠数据库强制，而不是靠约定：每个服务一个 MySQL 账号，`GRANT` 只授它自己那几张表（见 [`sql/03_accounts.sql`](sql/03_accounts.sql)），读写别人的表一执行就被拒绝。`DataOwnershipTest` 和每个服务模块里的 `DataSourceOwnershipTest` 盯着这一点。拆分时单体里那些跨表的访问，都是这样被找出来、改成调接口的。
+
+由所有权推出来的几个设计：
+
+- **消息带上发送所需的全部数据**（渠道、接收人、参数、模板快照）。发送服务消费时不用回表，接入服务在不在线都不影响它发送；模板在提交之后被改，也不影响已经在路上的通知。
+- **发送服务自己的本地消息表 `send_outbox`。** 被限流或夜间屏蔽推迟的消息，人工补偿、超时重发的消息，都要「改发送记录的状态」和「写一条延迟投递的消息」两步，它们必须在同一个本地事务里，所以这张表必须归发送服务。
+- **定时服务不写通知相关的表**，改成调用接入服务的发送接口，重复由 `biz_key` 唯一索引挡住。
+- **链路查询由接入服务聚合**：自己的数据直接查，发送服务的数据通过内部接口去要。
+- **清理由定时服务触发**，各服务删自己的表。
+
+### 拆完多了什么代价
+
+- **多了一层网关和几次网络调用。** 业务请求先到网关再转给服务；链路查询、定时服务提交提醒，都是一次服务之间的 HTTP 调用。压测量到网关这一跳的代价：单个请求多 4 毫秒左右，每秒受理的条数比绕过网关直接压接入服务少 6%；和单体版比整体低 4% 到 7%。接入服务本身不比单体版慢。和单体版同一天的对比见「压测结果」。
+- **多了要运维的组件。** Nacos 做注册中心和配置中心，单机大约占 650 到 750 MB 内存；部署单元从一个变成四个，四个服务要配同一份签名密钥，日志和监控也是四份。
+- **多了一类故障：对方不可用。** 单体里方法调用没有「对方挂了」这回事。对应的做法有三样：服务之间的调用都有超时（连接 1 秒、读 5 秒）；定时服务调接入服务有熔断（Sentinel：30 秒内失败 5 次就熔断 30 秒），熔断期间这一轮扫描直接结束，留到下一轮；链路查询拿不到发送服务的数据时返回已有的部分，并标明缺了哪部分。
+- **实例下线有延迟。** 实例被强行结束时来不及从 Nacos 注销，最长要 15 秒才会被标成不健康；调用方还把实例列表缓存 5 秒。这段时间里别的服务还会往它发请求，结果是连接被拒绝，调用方按「对方暂时不可用」处理。
+- **本地事务管不到跨服务的操作。** 见下一小节。
+
+### 为什么不用 Seata
+
+服务之间没有「必须同时改两边的表」的地方，所以不需要分布式事务：
+
+| 操作 | 涉及的表 | 怎么保证一致 |
+| --- | --- | --- |
+| 受理通知 | `notify_request`、`outbox_message` | 都归接入服务，一个本地事务 |
+| 消费一条消息 | `send_record`、`send_record_log` | 都归发送服务。失败靠 RocketMQ 重投，重复靠唯一索引和状态机 |
+| 推迟、补偿一条消息 | `send_record`、`send_outbox` | 都归发送服务，一个本地事务 |
+| 生成提醒 | `patent_fee`（定时服务）、`notify_request`（接入服务） | 不放进一个事务：调用接入服务的接口，失败了下一轮再生成，`biz_key` 唯一索引保证重复调用只生成一条 |
+
+每张表只被一个服务拥有、只被那个服务的本地事务修改，服务之间靠「本地消息表 + MQ」传递，是最终一致的。Seata 的 AT 模式能跨服务保持强一致，代价是全局锁、一个额外的事务协调中心（它自己也可能出故障），以及每张表的写入都要经过它的代理。这里没有需要强一致的跨表操作，引不来对应的收益。
+
+### 依赖版本
+
+拆分本身没有换掉单体在用的库的版本。Spring Cloud Alibaba 的依赖管理会把 rocketmq-client、fastjson、guava 等几个库管成别的版本，父 POM 里把它们钉回了单体时的版本。把单体版的可执行 jar 和三个业务服务的运行时类路径逐个比对过，只有一处不同：`objenesis` 从 3.3 变成了 3.4（一个在运行时动态生成类的工具库；单体里是依赖解析时被测试框架的传递版本压成了 3.3，拆分后的服务里是 Redisson 自己声明的版本）。这个小版本号没有去动它。
+
+新带进来的依赖都是微服务这一层要用的：Spring Cloud（网关、OpenFeign、客户端负载均衡）、Nacos 客户端、Sentinel（定时服务）、JWT 校验（nimbus-jose-jwt），以及后来加监控时的 Actuator、Micrometer 和 Prometheus 客户端。
+
+拆分没有改变对外的保证：不丢、不重、重试、死信、频次去重、夜间屏蔽的行为和单体版一致，原有的六个故障注入场景在微服务架构下全部重跑过，见「故障注入」。
+
 ## 全链路追踪
 
-`GET /notify/{requestId}/trace` 返回三部分：请求本身、对应的 outbox 消息、每个接收人的发送记录和它完整的状态变更历史。下面是一条被限流推迟过的短信（省略了部分字段和内容相同的条目）：
+`GET /notify/{requestId}/trace` 返回四部分：请求本身、接入服务写的 outbox 消息、发送服务写的延迟投递消息（`sendOutbox`）、每个接收人的发送记录和它完整的状态变更历史。前三部分里，前两部分在接入服务自己的库里直接查；后两部分归发送服务，接入服务通过内部接口向它要，再拼在一起返回。
+
+发送服务暂时不可用时，接口照样返回接入服务自己的那一部分，取不到的部分是 `null`，并在 `missingParts` 里写明缺了什么（`records`、`sendOutbox`），不会整个报错。
 
 ```json
 {
-  "requestId": "cfce387b47264bd3be0ab881ab23ffbe",
-  "bizKey": "smoke-134400-limit-3",
+  "requestId": "f912c4d841e240439051486843d3077f",
+  "bizKey": "readme-example-limited",
   "templateCode": "PATENT_FEE_DUE_SMS",
   "channel": "SMS",
   "receivers": ["13800000003"],
   "outbox": [
-    {"id": 415, "status": "SENT", "retryCount": 0},
-    {"id": 417, "status": "SENT", "retryCount": 0}
+    {"id": 162574, "status": "SENT", "retryCount": 0}
+  ],
+  "sendOutbox": [
+    {"id": 7986, "status": "SENT", "retryCount": 0},
+    {"id": 7987, "status": "SENT", "retryCount": 0}
   ],
   "records": [
     {
-      "id": 387,
+      "id": 170833,
       "receiver": "13800000003",
       "status": "SUCCESS",
       "attempts": 1,
-      "deferCount": 4,
+      "deferCount": 2,
       "failReason": "渠道限流（每 10000 毫秒最多 1 条），没有发送",
       "logs": [
         {"fromStatus": "", "toStatus": "PENDING", "detail": "第一次处理这条消息，创建发送记录"},
         {"fromStatus": "PENDING", "toStatus": "SENDING", "detail": "抢占成功，准备第 1 次调用渠道"},
-        {"fromStatus": "SENDING", "toStatus": "PENDING", "detail": "第 1 次推迟：渠道限流（每 10000 毫秒最多 1 条），没有发送，2026-12-10 13:44:04 再重新投递"},
+        {"fromStatus": "SENDING", "toStatus": "PENDING", "detail": "第 1 次推迟：渠道限流（每 10000 毫秒最多 1 条），没有发送，2026-12-22 20:40:26 再重新投递"},
+        {"fromStatus": "PENDING", "toStatus": "SENDING", "detail": "抢占成功，准备第 1 次调用渠道"},
+        {"fromStatus": "SENDING", "toStatus": "PENDING", "detail": "第 2 次推迟：渠道限流（每 10000 毫秒最多 1 条），没有发送，2026-12-22 20:40:36 再重新投递"},
+        {"fromStatus": "PENDING", "toStatus": "SENDING", "detail": "抢占成功，准备第 1 次调用渠道"},
         {"fromStatus": "SENDING", "toStatus": "SUCCESS", "detail": "发送成功"}
       ]
     }
-  ]
+  ],
+  "missingParts": []
 }
 ```
 
-能直接读出这条通知的来龙去脉：被限流推迟了 4 次（所以 outbox 里有 5 条消息，每推迟一次多一条），但真正调用渠道只有 1 次，最终发送成功。`send_record_log` 只追加不修改，记录改错了也能从头查。
+这是真实输出，只去掉了消息体和时间戳。能直接读出这条通知的来龙去脉：它被限流推迟了 2 次，但真正调用渠道只有 1 次，最终发送成功。每推迟一次，发送服务就在自己的 `send_outbox` 里写一条延迟投递的消息，所以 `sendOutbox` 里有 2 条；接入服务的 `outbox` 里始终只有 1 条。第 1 次推迟按最短等待时间（1 秒）排，回来时这个渠道的额度（10 秒 1 条）还没恢复，第 2 次就按配额的间隔排到了 10 秒之后。`send_record_log` 只追加不修改，记录改错了也能从头查。
 
 ## 测试
 
@@ -240,9 +373,11 @@ mvn test                    # 单元测试 + Testcontainers（真实的 MySQL �
 mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker compose up -d，终端要能找到 docker 命令
 ```
 
-跑 `-Dcompose=true` 之前先停掉平时启动的那个应用（`mvn spring-boot:run`）。它和测试里的实例在同一个消费组，会分走一部分消息；mock 短信的延迟、失败率和发送计数都是每个实例各记各的，对账就对不上了。
+跑 `-Dcompose=true` 之前先停掉平时启动的那几个服务。它们和测试里另起的实例在同一个消费组，会分走一部分消息；mock 短信的延迟、失败率和发送计数都是每个实例各记各的，对账就对不上了。链路测试还会在 Nacos 上改发送服务的配置，跑完恢复成 `docker/nacos/config/` 里的默认值，这期间别在控制台里留着手工改的值。
 
-单元测试覆盖状态机的合法和非法转换、错误分类、模板渲染、退避和等待时间的边界（注入固定的随机源，不靠抽样）、夜间屏蔽的时间判断（用可以拨动的时钟）。集成测试用 Testcontainers 起真实的 MySQL 和 Redis。
+单元测试覆盖状态机的合法和非法转换、错误分类、模板渲染、退避和等待时间的边界（注入固定的随机源，不靠抽样）、夜间屏蔽的时间判断（用可以拨动的时钟）、配置的绑定与刷新、熔断的打开与恢复。集成测试用 Testcontainers 起真实的 MySQL 和 Redis；服务之间调用的 Feign 接口，在用例里是对着一个假的 HTTP 服务测的（`StubServer`），和线上用的是同一套编码器、解码器。
+
+Testcontainers 起的 MySQL 时区跟着测试 JVM 走，用例跑之前会校验两边一致（见 `MySqlServer` 上的说明）。所以测试在哪个时区的机器上跑结果都一样。
 
 每次 push 和 pull request，GitHub Actions 都会在一台干净的 Linux 机器上用 JDK 17 跑一遍 `mvn test`，配置见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。依赖本机 compose 环境的链路测试在 CI 里不跑。
 
@@ -259,7 +394,17 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 | MQ 宕机 | `docker compose stop rocketmq-broker`，期间提交 20 条，再启动 | 接口照常受理；Broker 恢复后积压的消息全部发出 | `BrokerOutageComposeTest` |
 | 渠道持续失败 | mock 短信失败率调到 100% | 重试耗尽后 `DEAD`；把失败率调回 0 并调补偿接口后 `SUCCESS`，接收人只收到 1 条 | `DeadLetterComposeTest` |
 | 永久错误 | 收件人是 `not-an-email` | 不重试，直接 `FAILED`，原因写明地址不合法，6 秒后尝试次数仍是 1 | `PermanentErrorComposeTest` |
-| 定时任务重复执行 | 另起第二个应用进程，两个进程在同一时刻各自调 `POST /admin/remind/scan` | 只生成 1 条提醒请求；没拿到锁的进程直接跳过 | `MultiInstanceRemindComposeTest` |
+| 定时任务重复执行 | 另起第二个定时服务进程，两个进程在同一时刻各自调 `POST /admin/remind/scan` | 只生成 1 条提醒请求；没拿到锁的进程直接跳过 | `MultiInstanceRemindComposeTest` |
+
+拆成微服务之后，多了一类故障：对方的服务不可用。下面几个场景是拆分之后补的，前三个在原来那六个之外，每一个都真的起了多个进程：
+
+| 场景 | 怎么制造 | 期望结果 | 对应的测试 |
+| --- | --- | --- | --- |
+| 发送服务在发送途中被杀 | 一条短信已经进入发送、模拟供应商的回执已经写进库，这时强制结束发送服务进程 | 发送记录停在 `SENDING`。发送服务重启后，超时任务先核对回执，确认这条其实已经被受理，补记成 `SUCCESS`，不会再发一遍。回执只有 1 条 | `ReceiptCrashComposeTest` |
+| 接入服务停了 | 停掉接入服务进程，反复触发提醒扫描 | 每次扫描很快返回「依赖的服务暂时不可用」；连续 5 次失败后熔断器打开，之后的扫描不再发起调用。接入服务恢复后，下一轮扫描把没提交的提醒补上，再扫一次不会重复 | `ApiOutageRemindComposeTest` |
+| 积压过载 | 停掉 Broker，让接入服务的 outbox 越积越多 | 积压到阈值后，普通通知被拒绝（HTTP 429，`Retry-After: 5`），不写库；积压降下来后自动恢复受理，这期间已受理的消息照常补发，不丢不重 | `BacklogComposeTest` |
+| 配置动态下发 | 起 2 个发送服务实例，在 Nacos 上把短信限流从每秒 20 条改成 2 条 | 两个实例都生效：各自读到的配置变了，也各自按新规则推迟过消息 | `NacosDynamicConfigComposeTest` |
+| 网关 | 只连网关端口，访问四个服务的接口和 `/internal/**` | 按路径转到对应的服务，链路查询这种跨服务的调用也是通的；`/internal/**` 是 404 | `GatewayRoutingComposeTest` |
 
 另外两个测试直接盯着实现细节，防止被改坏：`SendRecordFencingTest` 模拟「线程卡住、被重置重发、卡住的线程又回来改状态」，验证迟到的写入被拒绝；`OutboxRelayIsolationTest` 复现「转发器锁住一批行期间插入新行被挡住」，验证读已提交下不再被挡。
 
@@ -267,32 +412,38 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 
 数字都来自本机 Docker 环境：一台笔记本上同时跑应用、JMeter 和所有中间件，只能说明量级和相对关系。完整的环境、方法和数据见[压测报告](docs/load-test-report.md)。
 
+下面是微服务版（经网关压接入服务）在 2026-12-22 的数字。当天把单体版（标签 `v1-monolith`）也在同样的条件下压了一遍作对照：两个版本都先持续压 5 分钟以上、结果丢弃，再正式量。这台机器上同一个场景两次运行能差 30% 以上，刚启动的几分钟还会明显偏慢，所以数字只在「同一天、同样的做法」之间可比。过程和更多样本见报告里的[「微服务版与单体版对比」](docs/load-test-report.md#微服务版与单体版对比)。
+
 发送接口不限速地压，渠道限流关掉：
 
-| 条件 | 接口 QPS | 接口延迟 P50 / P95 / P99 | 端到端延迟 P95 | 丢失 / 重复 |
+| 条件 | 微服务版 QPS | 接口延迟 P50 / P95 / P99 | 单体版同一天 QPS | 丢失 / 重复 |
 | --- | --- | --- | --- | --- |
-| 1 个并发 | 55 | 17 / 23 / 26 毫秒 | 0.22 秒 | 0 / 0 |
-| 10 个并发 | 228 | 41 / 52 / 62 毫秒 | 24.2 秒 | 0 / 0 |
-| 50 个并发 | 468 | 91 / 156 / 207 毫秒 | 38.4 秒 | 0 / 0 |
+| 1 个并发，30 秒 | 34 | 27 / 37 / 44 毫秒 | 35 | 0 / 0 |
+| 10 个并发，30 秒 | 142 | 65 / 90 / 107 毫秒 | 150 | 0 / 0 |
+| 50 个并发，15 秒 | 274 | 167 / 262 / 338 毫秒 | 294 | 0 / 0 |
 
-- 接口每秒能受理四百多条，但后台消费、发送这一段每秒只能处理 120 多条。提交得比这快，消息就在 outbox 和 MQ 里排队，端到端延迟随之变长。
-- 按每秒 44 到 76 条提交时，消息不排队，端到端 P95 在 0.22 到 0.40 秒之间。
-- 短信渠道限流在 20 条每秒时，渠道每秒被调用的次数被压在 20，接口不受影响。
-- **下游变慢时接口不受影响。** 把短信渠道的处理耗时调到 500 毫秒，异步接口仍然是 346 QPS、P95 31 毫秒；同样条件下的同步对照接口掉到 18 QPS、P95 506 毫秒。
-
-15 个场景一共受理 62724 次请求，其中 37824 条走异步链路，丢失 0、重复 0。
-
-压测中还发现并修掉了三个问题：转发器的事务挡住接口写入、数据库连接池太小、转发器扫描间隔太大。改前改后的对照见压测报告。
+- **和单体版比，低 4% 到 7%。** 差的部分是网关这一跳：同一个接入服务，绕过网关直连是 151 QPS、每个请求 62 毫秒（单体版 150 QPS、63 毫秒），经网关是 142 QPS、67 毫秒。接入服务本身和单体版一样快。
+- 按固定速率提交时，两个版本的端到端延迟没有差别：每秒 42 条时 P95 是 0.29 秒（单体版 0.31），每秒 67 条时是 0.54 秒（0.58）。
+- 接口每秒能受理两百多条，但后台消费、发送这一段每秒只能处理七十九条到八十二条（受理条数除以「压测时长加排空耗时」，单体版一样）。提交得比这快，消息就在 outbox 和 MQ 里排队，端到端延迟随之变长：10 个并发那档，端到端 P50 是 14 秒。
+- 短信渠道限流在 20 条每秒时，渠道每秒被调用的次数被压在 20 上下（单秒峰值 21）。
+- **下游变慢时接口不受影响。** 把短信渠道的处理耗时调到 500 毫秒，接口是 204 QPS、P95 63 毫秒，和渠道正常时差不多；同样条件下的同步对照接口只有 18 QPS、P95 520 毫秒。
+- 这一天微服务版一共压了 81 组，受理 148697 次，丢失 0、重复 0。
+- 压测中发现并修掉了五个问题。单体版时的三个是转发器的事务挡住接口写入、数据库连接池太小、转发器扫描间隔太大；拆分之后又出现两个：服务之间不缓存实例列表，网关到上游的连接池太小。改前改后的对照都在报告里。
 
 ## 已知限制
 
 - 站内信渠道没有实现，只做了邮件和 mock 短信。
 - 短信是 mock 渠道，不接真实短信商。
-- 应用刚启动时，第一条通知比之后的慢：全新环境里实测是 1.3 到 1.7 秒，之后只要不堆积，端到端延迟在半秒以内。
-- 一条通知在消费时要提交 4 次事务。本机 Docker 环境下，消费、发送这一段持续每秒能处理约 123 条（单秒峰值 160 多条）；提交得比这快就会在 outbox 和 MQ 里排队，端到端延迟随之变长。
+- 应用刚启动时，第一条通知比之后的慢：全新环境里实测是 1.3 到 1.7 秒，之后只要不堆积，端到端延迟在半秒左右。
+- 一条通知在消费时要提交 4 次事务。本机 Docker 环境下，消费、发送这一段持续每秒能处理八十条左右，单秒峰值 106 到 115 条（2026-12-22 稳定之后的测量，两个版本一样）；提交得比这快就会在 outbox 和 MQ 里排队，端到端延迟随之变长。12 月 10 日测出的每秒 123 条、峰值 160 多条，今天在单体版上也复现不出来，原因见压测报告。
 - 旧版指数退避压测（大批量新策略尚待同环境复测，另见 [30 条链路对照](docs/load-test-report.md#限流重投小批量对照)）中，被限流推迟的消息要等退避时间到了才回来，这段时间配额是空着的。实测限 20 条每秒、积压 1400 多条时，实际每秒只发了 10.6 条，配额用了五成左右。
 - 渠道正常时，异步接口的延迟并不比同步接口低，因为它要等事务提交落盘。异步换来的是下游变慢或出故障时接口不受影响，以及不丢、可重试、可追踪。
 - 压测数字是单机本地压测，应用、JMeter 和所有中间件在同一台笔记本上，只能说明量级和各部分的相对关系。
+- 服务的 JVM 时区必须和 MySQL 的时区一致，见「快速开始」。两边不一致时应用不会报错，但被推迟的消息会提前或推后几个小时投递，夜间屏蔽的时段也会算错。
+- compose 里的 Nacos 默认没有开鉴权：本机 8848 端口上的接口谁都能读写配置、上下线实例。这和 MySQL 用 root/root 一样，只适合本地开发，对外部署时要打开。
+- 实例被强行结束（`kill -9`、进程崩溃）时来不及从 Nacos 注销，最长要 15 秒才被标成不健康，调用方缓存的实例列表再晚最多 5 秒才更新，这期间别的服务还会往它发请求。正常关闭（`SIGTERM`）时会自己注销，这时只剩缓存的那最多 5 秒。
+- `notify_request` 和 `sms_receipt` 目前没有清理，会一直增长。`send_record` 不删是有意的（查链路要用），这两张表是还没做。
+- CI 只跑 `mvn test`，依赖本机 compose 环境的 15 个链路测试类要在本机手动跑。
 
 ## 设计问答
 
@@ -309,6 +460,13 @@ mvn test -Dcompose=true     # 再加上真实 RocketMQ 链路：需要先 docker
 | Redis 挂了怎么办，放行还是拒绝？ | 核心设计 6 |
 | Outbox 转发器为什么不会挡住写入？ | 核心设计 1、`OutboxRelayIsolationTest` |
 | outbox 表和日志表越来越大怎么办？清理的时候会不会影响投递？ | 核心设计 7 |
+| 为什么拆成微服务？拆完多了什么代价？ | 从单体到微服务的演进 |
+| 服务边界按什么划的？为什么不按技术分层拆？ | 从单体到微服务的演进「怎么拆」、`DataOwnershipTest` |
+| 服务之间为什么不用分布式事务（Seata）？ | 从单体到微服务的演进「为什么不用 Seata」 |
+| 对方的服务挂了、卡住了怎么办？ | 从单体到微服务的演进「拆完多了什么代价」、`NotifyApiCircuitBreakerTest`、`ApiOutageRemindComposeTest` |
+| 发送服务拿不到数据时，链路查询返回什么？ | 全链路追踪、`NotifyTraceApiTest` |
+| 限流、夜间屏蔽的配置怎么在运行时改？多个实例怎么保持一致？ | 快速开始（Nacos）、`DynamicConfigTest`、`NacosDynamicConfigComposeTest` |
+| 管理接口怎么鉴权？令牌被冒用怎么办？ | 身份与权限 |
 
 ## 渠道回执与人工核查
 
