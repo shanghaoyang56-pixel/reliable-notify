@@ -428,6 +428,9 @@ def main():
                         help="压测期间把 mock 短信渠道的处理耗时改成多少毫秒，模拟下游渠道变慢；跑完恢复")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9100)
+    parser.add_argument("--admin-port", type=int, default=None,
+                        help="管理接口所在的端口，默认和 --port 相同。压网关时不用管；绕过网关直连接入服务压测时"
+                             "管理接口在发送服务上（默认 9102），要单独指出来")
     parser.add_argument("--jmeter", default=os.environ.get("JMETER_HOME"), help="JMeter 安装目录，默认取环境变量 JMETER_HOME")
     parser.add_argument("--mysql-container", default="notify-mysql")
     parser.add_argument("--mailpit", default="http://localhost:8025", help="Mailpit 的地址")
@@ -440,25 +443,27 @@ def main():
     os.makedirs(RESULTS_DIR, exist_ok=True)
     run_id = time.strftime("%H%M%S") + random.choice("abcdefgh")
     base = "http://{}:{}".format(args.host, args.port)
+    # 查配置、清计数这些管理接口的地址。压网关时和 base 是同一个；直连接入服务时管理接口在发送服务上
+    admin = "http://{}:{}".format(args.host, args.admin_port or args.port)
     container = args.mysql_container
     is_sms = args.template.endswith("SMS")
     is_async = args.path == ASYNC_PATH
 
     # 0. 应用得在运行
-    rate_limit_before = http("GET", base + "/admin/rate-limit/config")["data"]
+    rate_limit_before = http("GET", admin + "/admin/rate-limit/config")["data"]
 
     # 压测期间临时改掉的配置（渠道限流、mock 短信的耗时）都要等这一组的消息全部发完才恢复：
     # JMeter 一停就恢复的话，还在排队的消息会被恢复后的配置挡住，量出来的结果就不是这组配置的了
     with ExitStack() as overrides:
         if args.sms_delay is not None:
-            sms_before = http("GET", base + "/admin/mock-sms/config")["data"]
-            overrides.enter_context(mock_sms_delay(base, sms_before, args.sms_delay))
+            sms_before = http("GET", admin + "/admin/mock-sms/config")["data"]
+            overrides.enter_context(mock_sms_delay(admin, sms_before, args.sms_delay))
         if args.rate_limit == "off":
-            overrides.enter_context(channel_limiter_off(base, rate_limit_before))
-        run_once(args, base, container, is_sms, is_async, run_id)
+            overrides.enter_context(channel_limiter_off(admin, rate_limit_before))
+        run_once(args, base, admin, container, is_sms, is_async, run_id)
 
 
-def run_once(args, base, container, is_sms, is_async, run_id):
+def run_once(args, base, admin, container, is_sms, is_async, run_id):
     """一组压测的全部步骤：准备、压测、等消息发完、对账、输出"""
     # 0. 预热：先发一条并等它发送成功，再开始计时（同步对照接口不经过这条链路，不用预热）
     if is_async:
@@ -466,7 +471,7 @@ def run_once(args, base, container, is_sms, is_async, run_id):
 
     # 1. 清点数用的计数器：mock 短信的发送计数、Mailpit 的 SMTP 接收计数。
     #    邮件不能到 Mailpit 的收件箱里数：它默认只保留最新的 500 封，超出的会被淘汰
-    http("DELETE", base + "/admin/mock-sms/sent-counts")
+    http("DELETE", admin + "/admin/mock-sms/sent-counts")
     smtp_accepted_before = mailpit_accepted(args.mailpit)
 
     # 2. 记下现在最大的请求 ID，之后只统计这一组压测提交的
@@ -536,7 +541,7 @@ def run_once(args, base, container, is_sms, is_async, run_id):
 
     # 5. 渠道实际被调用了多少次：短信看 mock 的发送计数，邮件看 Mailpit 通过 SMTP 收下了多少封
     if is_sms:
-        counts = http("GET", base + "/admin/mock-sms/sent-counts")["data"]
+        counts = http("GET", admin + "/admin/mock-sms/sent-counts")["data"]
         delivered = sum(counts.values())
         sent_more_than_once = sum(1 for count in counts.values() if count > 1)
     else:

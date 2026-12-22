@@ -20,9 +20,19 @@ spring:
         ip: ${NACOS_DISCOVERY_IP:127.0.0.1}
     loadbalancer:
       cache:
-        # 不缓存从 Nacos 拿到的实例列表，理由见 notify-api 的 application.yml
-        enabled: false
+        # 缓存从 Nacos 拿到的实例列表，5 秒过期。理由和取值见 notify-api 的 application.yml
+        enabled: true
+        ttl: 5s
     gateway:
+      httpclient:
+        pool:
+          # 网关到每个上游服务的连接池上限。默认是 max(16, 2 × CPU 核数)，在 16 线程的机器上是 32。
+          # 一个连接同一时刻只能跑一个请求，而提交一个请求要等接入服务写库落盘（几十到两百毫秒），
+          # 所以同时最多只有 32 个请求在处理，吞吐被「32 ÷ 单请求耗时」封顶：
+          # 压测时 50 个并发经网关卡在 168 QPS，绕过网关直连接入服务是 293。
+          # 调到比接入服务的工作线程数（Tomcat 默认 200）还多，上限就由接入服务自己的处理能力决定，而不是网关。
+          # 调大之后同一组压测是 245 QPS，见 docs/load-test-report.md「微服务版与单体版对比」
+          max-connections: 500
       routes:
         # 写在前面的先匹配。所以更具体的 /notify/send-sync 要放在 /notify/** 的前面。
         # 目标写成 lb://服务名：每来一个请求，按服务名到 Nacos 里查这个服务当前的实例列表，挑一个转发过去。
