@@ -39,6 +39,10 @@ class NotifySendRollbackTest extends IntegrationTestBase {
 
     @Test
     void testRollbackWhenFailureBeforeCommit() throws Exception {
+        // 两张表在整个模块的测试里共用，下面数的是整张表的行数。别的用例可能留下行（比如用自己的账号写完之后删不掉），
+        // 先清空，数出来的才只是这一次请求的结果。CI 上用例的执行顺序每次都可能不一样，不能指望自己排在前面
+        clearTables("notify_request", "outbox_message");
+
         mockMvc.perform(post("/notify/send")
                         .contentType(MediaType.APPLICATION_JSON)
                         .characterEncoding("UTF-8")

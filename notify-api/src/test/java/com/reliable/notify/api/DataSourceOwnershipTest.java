@@ -90,5 +90,8 @@ class DataSourceOwnershipTest extends IntegrationTestBase {
                 + "VALUES (?, 'notify-send-topic', '{}', 'NEW', 0, NOW())", requestId);
         jdbcTemplate.update("UPDATE outbox_message SET status = 'SENT' WHERE request_id = ?", requestId);
         jdbcTemplate.update("DELETE FROM outbox_message WHERE request_id = ?", requestId);
+        // notify_request 这一行接入服务的账号删不掉（没有授 DELETE，见 sql/03_accounts.sql），用 root 删。
+        // 不删的话它会留在这个模块共用的测试库里：NotifySendRollbackTest 数的是整张表的行数，排在它后面的那次就会失败
+        new JdbcTemplate(rootDataSource()).update("DELETE FROM notify_request WHERE request_id = ?", requestId);
     }
 }
