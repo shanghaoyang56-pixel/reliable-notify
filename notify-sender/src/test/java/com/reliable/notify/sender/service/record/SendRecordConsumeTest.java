@@ -53,7 +53,6 @@ import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -439,8 +438,8 @@ class SendRecordConsumeTest extends IntegrationTestBase {
         assertEquals(deferred.getId(), redelivery.recordId(), "只针对被推迟的那一条记录");
         assertTrue(redelivery.isComplete(), "重新投递的消息带着这条通知的全部内容");
 
-        // 延迟消息被重新投递，令牌还没恢复：再次推迟。每次推迟都写一条新的消息，
-        // 而且等得比上一次久（指数退避），不至于每过一两秒就回来抢一次令牌
+        // 延迟消息被重新投递，令牌还没恢复：再次推迟。每次推迟都写一条新的消息，都只针对这一条记录，
+        // 投递时间都在未来，不至于马上又回来抢令牌
         sendRecordService.consume(redelivery);
         assertEquals(2, record(second.requestId(), "13900000002").getDeferCount());
         assertEquals(0, record(second.requestId(), "13900000002").getAttempts());
@@ -449,10 +448,16 @@ class SendRecordConsumeTest extends IntegrationTestBase {
                         .eq(SendOutboxMessageDO::getRequestId, second.requestId())
                         .orderByAsc(SendOutboxMessageDO::getId));
         assertEquals(2, retries.size());
-        // 投递时间只精确到秒：第一次等 1~2 秒、第二次等 2~4 秒，落在同一秒里是正常的，但不能更早
-        assertFalse(retries.get(1).getNextRetryAt().isBefore(retries.get(0).getNextRetryAt()),
-                "第二次推迟应该等得更久，至少不会更早。第一次：" + retries.get(0).getNextRetryAt()
-                        + "，第二次：" + retries.get(1).getNextRetryAt());
+        // 投递时间只精确到秒，所以留足余量再比较：至少推到 1 秒以后（ChannelRateLimiter 的起始等待）
+        LocalDateTime justNow = LocalDateTime.now().minusSeconds(1);
+        for (SendOutboxMessageDO retry : retries) {
+            assertEquals("NEW", retry.getStatus());
+            assertEquals(deferred.getId(), Messages.stored(retry).recordId(), "只针对被推迟的那一条记录");
+            assertTrue(retry.getNextRetryAt().isAfter(justNow), "重新投递的消息，投递时间应该在未来：" + retry.getNextRetryAt());
+        }
+        // 这里不断言「第二次比第一次等得久」。等多久由 ChannelRateLimiter 按限流配额排程：积压排满了上限之后，
+        // 为了不让所有消息都挤在上限那一刻回来，等待时间是「上限 + 一个随机量」，本来就不保证一次比一次晚。
+        // 排程的数值在 ChannelRateLimiterTest 里换成确定的随机源验证
     }
 
     private SendOutboxMessageDO sendOutboxOf(String requestId) {

@@ -1,5 +1,6 @@
 package com.reliable.notify.test;
 
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -36,6 +37,16 @@ public abstract class IntegrationTestBase {
 
     static {
         REDIS.start();
+    }
+
+    /**
+     * 应用默认自己的时区和数据库的时区是同一个（原因见 {@link MySqlServer} 类上的说明）。
+     * 测试库是按这个 JVM 的时区起的，跑用例之前确认一下：环境不对时给一句看得懂的原因，
+     * 而不是等到某个「时间还没到的消息被投递了」的断言莫名其妙地失败
+     */
+    @BeforeAll
+    static void databaseAndJvmUseTheSameTimeZone() {
+        MySqlServer.get().assertSameTimeZoneAsJvm();
     }
 
     /**

@@ -130,6 +130,27 @@ class ChannelRateLimiterTest {
     }
 
     @Test
+    void saturatedBacklogIsSpreadAtRandomSoALaterWaitCanBeShorter() {
+        // 短信 1 条 / 分钟。之前已经有一次推迟把这个渠道的排程推到了 61 秒处
+        RateLimitProperties.Rule onePerMinute = new RateLimitProperties.Rule();
+        onePerMinute.setRate(1);
+        onePerMinute.setIntervalMs(60_000);
+        properties.setRules(Map.of(Channel.SMS, onePerMinute));
+        rateLimiter.schedule(Channel.SMS, 1, 0);
+
+        // 现在有两接连着被推迟的消息：配额排到了 30 秒上限之外。两次都是「上限 + 随机量」
+        rateLimiter.setRandom(bound -> bound - 1);
+        long first = rateLimiter.schedule(Channel.SMS, 1, 10_000);
+        rateLimiter.setRandom(bound -> 0);
+        long second = rateLimiter.schedule(Channel.SMS, 1, 10_050);
+
+        assertEquals(59999, first);
+        // 随机量是为了不让积压的消息都挤在同一刻回来，代价是后一次推迟可能比前一次等得短。
+        // 「越等越久」是指数退避才有的性质，这里没有：调用方和测试都不能依赖它
+        assertEquals(30000, second);
+    }
+
+    @Test
     void concurrentReservationsAreDistinctAndChannelsAreIndependent() {
         long[] slots = java.util.stream.IntStream.range(0, 200).parallel()
                 .mapToLong(i -> rateLimiter.schedule(Channel.SMS, 1, 0)).sorted().toArray();
